@@ -31,6 +31,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import com.slickstream.data.settings.AppSettings
 import com.slickstream.data.settings.ScreenCalibration
@@ -84,6 +86,9 @@ class MainActivity : ComponentActivity() {
         if (!onTv && castManager.dispatchVolumeKey(event)) return true
         return super.onKeyUp(keyCode, event)
     }
+
+    /** Null until the first read finishes (see onCreate). */
+    private val loadedSettings = MutableStateFlow<AppSettings?>(null)
 
     // Authoritative TV signal (LEANBACK feature OR-ed with TV ui-mode); see DeviceProfile.
     private val onTv: Boolean get() = deviceProfile.isTv
@@ -168,8 +173,19 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen()
+        val splash = installSplashScreen()
         super.onCreate(savedInstanceState)
+        // The saved density and TV calibration size the whole app, so hold the splash until they are
+        // read instead of drawing the defaults first and jumping.
+        splash.setKeepOnScreenCondition { loadedSettings.value == null }
+        lifecycleScope.launch {
+            runCatching { settingsRepository.settings.collect { loadedSettings.value = it } }
+            loadedSettings.compareAndSet(null, AppSettings())   // unreadable: never hang on the splash
+        }
+        lifecycleScope.launch {
+            delay(SETTINGS_WAIT_MS)
+            loadedSettings.compareAndSet(null, AppSettings())
+        }
         enableEdgeToEdge()
         applyTvImmersiveIfNeeded()
         // Resume cross-device sync on EVERY cold launch. restoreSession() -> onSignedIn() attaches the
@@ -180,7 +196,11 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch { runCatching { authRepository.restoreSession() } }
         // Keep the free streaming-addon set current automatically (daily): discover + health-check, no
         // manual URLs. Background; torrents are the fallback if it finds nothing.
-        lifecycleScope.launch { runCatching { addonRegistry.refreshIfStale() } }
+        // Held back so up to 40 health checks don't compete with Home's first rows and posters.
+        lifecycleScope.launch {
+            kotlinx.coroutines.delay(20_000)
+            runCatching { addonRegistry.refreshIfStale() }
+        }
         // Re-queue any download that was mid-flight when the app was last killed, so "download a season
         // for the plane" survives a swipe-away or a reboot instead of stalling half-done.
         lifecycleScope.launch { runCatching { downloadManager.resumeInterrupted() } }
@@ -188,8 +208,8 @@ class MainActivity : ComponentActivity() {
         // is live without waiting for a real crash). No-op in debug.
         runCatching { diagnostics.heartbeatOncePerVersion() }
         setContent {
-            val settings by settingsRepository.settings
-                .collectAsStateWithLifecycle(initialValue = AppSettings())
+            val loaded by loadedSettings.collectAsStateWithLifecycle()
+            val settings = loaded ?: return@setContent
             // Live override (in-memory, instant) wins while the user is on the calibration screen;
             // otherwise the persisted values drive the fit. null = no override active.
             val liveCalibration by settingsRepository.liveCalibration
@@ -225,5 +245,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private companion object {
+        /** Longest the splash may wait for the saved settings. */
+        const val SETTINGS_WAIT_MS = 500L
     }
 }

@@ -49,6 +49,12 @@ class SportsViewModel @Inject constructor(
     private val _sheet = MutableStateFlow<StreamSheet?>(null)
     val sheet: StateFlow<StreamSheet?> = _sheet.asStateFlow()
 
+    // Declared before `init`, whose load may already set them.
+    private var eventsJob: Job? = null
+    private var refreshJob: Job? = null
+    private var streamsJob: Job? = null
+    private var lastLoadedAtMs = 0L
+
     init {
         if (repo.enabled) loadCategories()
     }
@@ -58,6 +64,7 @@ class SportsViewModel @Inject constructor(
             _state.value = State(enabled = false, loadingCategories = false)
             return
         }
+        refreshJob?.cancel()
         _state.update { it.copy(loadingCategories = true, error = null) }
         viewModelScope.launch {
             when (val r = repo.categories()) {
@@ -73,7 +80,36 @@ class SportsViewModel @Inject constructor(
         }
     }
 
-    private var eventsJob: Job? = null
+    /**
+     * Called whenever the screen comes back to the front. Reloads the sports and the selected list once
+     * they are over a minute old, leaving the current list up meanwhile (and if the reload fails).
+     */
+    fun refreshIfStale() {
+        val s = _state.value
+        if (!s.enabled || s.loadingCategories || s.loadingEvents) return
+        val id = s.selectedId
+        if (s.categories.isEmpty() || id == null) {
+            loadCategories()
+            return
+        }
+        if (s.error != null) {
+            select(id)
+            return
+        }
+        if (System.currentTimeMillis() - lastLoadedAtMs < STALE_MS) return
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            val cats = (repo.categories() as? DataResult.Success)?.data ?: return@launch
+            val events = (repo.events(id) as? DataResult.Success)?.data ?: return@launch
+            lastLoadedAtMs = System.currentTimeMillis()
+            _state.update {
+                it.copy(
+                    categories = SportsRefresh.categories(it.categories, cats, it.selectedId),
+                    events = SportsRefresh.events(it.events, events, lastFocusedEventId),
+                )
+            }
+        }
+    }
 
     /**
      * The event card the cursor was last on, so returning from the live player puts you back on the
@@ -95,8 +131,11 @@ class SportsViewModel @Inject constructor(
     fun select(categoryId: String) {
         // Select-on-focus drives this from the TV chip rail, so ignore re-selecting the current tab
         // and cancel any in-flight load when the tab changes (no stale results racing in).
-        if (_state.value.selectedId == categoryId) return
+        // A failed or empty list may be asked for again: that is how the user retries it.
+        val s = _state.value
+        if (s.selectedId == categoryId && s.error == null && (s.loadingEvents || s.events.isNotEmpty())) return
         eventsJob?.cancel()
+        refreshJob?.cancel()
         _state.update { it.copy(selectedId = categoryId, loadingEvents = true, events = emptyList(), error = null) }
         eventsJob = viewModelScope.launch {
             when (val r = repo.events(categoryId)) {
@@ -104,7 +143,10 @@ class SportsViewModel @Inject constructor(
                 // sometimes twice in "Live now"), and the events grid keys on id — a duplicate id made
                 // Compose's LazyColumn/Row throw IllegalArgumentException (the instant Android-TV sports
                 // crash on stream select, once a recompose re-measured the list).
-                is DataResult.Success -> _state.update { it.copy(events = r.data.distinctBy { e -> e.id }, loadingEvents = false) }
+                is DataResult.Success -> {
+                    lastLoadedAtMs = System.currentTimeMillis()
+                    _state.update { it.copy(events = r.data.distinctBy { e -> e.id }, loadingEvents = false) }
+                }
                 is DataResult.Error -> _state.update { it.copy(loadingEvents = false, error = r.message) }
             }
         }
@@ -113,19 +155,32 @@ class SportsViewModel @Inject constructor(
     fun retry() = loadCategories()
 
     fun openStreams(event: SportEvent) {
+        streamsJob?.cancel()
         _sheet.value = StreamSheet(event = event, loading = true)
-        viewModelScope.launch {
-            when (val r = repo.streams(event)) {
-                is DataResult.Success -> _sheet.update {
-                    val streams = r.data.distinctBy { s -> s.id }   // same guard for the feed list's keys
-                    it?.copy(loading = false, streams = streams, error = if (streams.isEmpty()) "No live feeds for this event yet." else null)
+        streamsJob = viewModelScope.launch {
+            val r = repo.streams(event)
+            _sheet.update { current ->
+                // Never fill another game's picker with these feeds.
+                if (current == null || current.event.id != event.id) return@update current
+                when (r) {
+                    is DataResult.Success -> {
+                        val streams = r.data.distinctBy { s -> s.id }   // same guard for the feed list's keys
+                        current.copy(
+                            loading = false,
+                            streams = streams,
+                            error = if (streams.isEmpty()) "No live feeds for this event yet." else null,
+                        )
+                    }
+                    is DataResult.Error -> current.copy(loading = false, error = r.message)
                 }
-                is DataResult.Error -> _sheet.update { it?.copy(loading = false, error = r.message) }
             }
         }
     }
 
-    fun dismissStreams() { _sheet.value = null }
+    fun dismissStreams() {
+        streamsJob?.cancel()
+        _sheet.value = null
+    }
 
     /** Stash the chosen feed for [com.slickstream.feature.live.LivePlayerViewModel] and clear the sheet. */
     fun prepareToPlay(sheet: StreamSheet, stream: SportStream) {
@@ -143,5 +198,33 @@ class SportsViewModel @Inject constructor(
         )
         _sheet.value = null
         diagnostics.breadcrumb("sports.prepareToPlay done -> navigating to live player")
+    }
+
+    private companion object {
+        /** Matches how long the repository keeps a schedule, so a refresh really fetches a new one. */
+        const val STALE_MS = 60_000L
+    }
+}
+
+/** How a background refresh is merged into what is on screen. */
+internal object SportsRefresh {
+
+    /** The new chip row. The selected sport keeps its chip even when its last game has just finished. */
+    fun categories(shown: List<SportCategory>, fresh: List<SportCategory>, selectedId: String?): List<SportCategory> {
+        val cats = fresh.distinctBy { it.id }
+        val index = shown.indexOfFirst { it.id == selectedId }
+        if (index < 0 || cats.any { it.id == selectedId }) return cats
+        return cats.toMutableList().apply { add(index.coerceAtMost(size), shown[index]) }
+    }
+
+    /**
+     * The new event list. A game that has ended drops off, except the one the TV cursor was last on:
+     * removing the focused card would leave the remote with nothing focused. It stays, no longer live.
+     */
+    fun events(shown: List<SportEvent>, fresh: List<SportEvent>, focusedId: String?): List<SportEvent> {
+        val events = fresh.distinctBy { it.id }
+        val index = shown.indexOfFirst { it.id == focusedId }
+        if (index < 0 || events.any { it.id == focusedId }) return events
+        return events.toMutableList().apply { add(index.coerceAtMost(size), shown[index].copy(isLive = false)) }
     }
 }

@@ -1,8 +1,6 @@
 package com.slickstream.data.torrent
 
 import android.content.Context
-import android.content.Intent
-import android.os.Build
 import android.util.Log
 import com.slickstream.core.model.StartupBlocker
 import com.slickstream.core.model.StreamSource
@@ -25,7 +23,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -51,8 +51,11 @@ class TorrentStreamerImpl @Inject constructor(
     @Volatile
     private var httpServer: StreamHttpServer? = null
 
-    /** Number of flows currently collecting (drives the foreground service lifecycle). */
-    private val activeStreams = AtomicInteger(0)
+    /** Flows currently collecting. All of them need the HTTP server; only playback needs the foreground
+     *  service, because offline downloads run under DownloadService. Guarded by this object's monitor. */
+    private var activeStreams = 0
+    private var activePlaybacks = 0
+    private var serviceStarted = false
 
     /** infoHash -> source, so resume()/pause() can re-derive parameters if needed. */
     private val sources = ConcurrentHashMap<String, StreamSource>()
@@ -60,6 +63,10 @@ class TorrentStreamerImpl @Inject constructor(
     /** Active collectors per info-hash. A set was wrong when playback + an offline download shared a
      *  torrent: closing either collector removed protection and paused/evicted bytes under the other. */
     private val streamingRefs = ConcurrentHashMap<String, AtomicInteger>()
+    /** The subset of [streamingRefs] that is playback, not an offline download. */
+    private val playbackRefs = ConcurrentHashMap<String, AtomicInteger>()
+    /** Streams whose file is fully on disk, so they no longer compete for bandwidth. */
+    private val finishedHashes: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val acquiringRefs = ConcurrentHashMap<String, AtomicInteger>()
     private val activeSelections = ConcurrentHashMap<String, StreamSelection>()
     private val selectionLocks = ConcurrentHashMap<String, Mutex>()
@@ -107,6 +114,7 @@ class TorrentStreamerImpl @Inject constructor(
         source: StreamSource,
         startPositionFraction: Float,
         concentrate: Boolean,
+        background: Boolean,
     ): Flow<StreamStatus> = callbackFlow {
         sources[source.infoHash] = source
 
@@ -116,13 +124,7 @@ class TorrentStreamerImpl @Inject constructor(
             return@callbackFlow
         }
 
-        try {
-            onStreamStarted()
-        } catch (t: Throwable) {
-            trySend(errorStatus(source, "Failed to start torrent service: ${t.message ?: "unknown error"}"))
-            close()
-            return@callbackFlow
-        }
+        onStreamStarted(background)
 
         var emittedReady = false
 
@@ -159,16 +161,16 @@ class TorrentStreamerImpl @Inject constructor(
                     // Source mapping canonicalizes v1 hashes, so these normally match. Store under the
                     // engine key as the final authority and claim ownership before releasing the lock.
                     activeSelections[canonicalHash] = selection
-                    markStreaming(canonicalHash)
+                    markStreaming(canonicalHash, background)
                 }
             }
         } catch (cancelled: CancellationException) {
-            onStreamStopped()
+            onStreamStopped(background)
             throw cancelled
         } catch (t: Throwable) {
             Log.e(TAG, "addMagnet failed", t)
             trySend(errorStatus(source, t.message ?: "Failed to load torrent"))
-            onStreamStopped()
+            onStreamStopped(background)
             close()
             return@callbackFlow
         } finally {
@@ -207,17 +209,25 @@ class TorrentStreamerImpl @Inject constructor(
         // Make room if we're over budget — but protect the active stream(s) AND the warmed next-episode
         // torrent. The warm is PAUSED (not active), so without this it was the first thing evicted while
         // the current episode kept downloading, which is why "precache did nothing" after a long episode.
+        // The whole file will be fetched, so room for the rest of it is made now rather than when the
+        // disk fills mid-film.
+        val lowStorage = AtomicBoolean(false)
         scope.launch {
-            runCatching { cache.enforceBudget(protectedSet()) }
+            runCatching {
+                cache.enforceBudget(protectedSet(), reserveBytes = bytesStillToStore(infoHash))
+                val usable = cache.usableSpace()
+                val left = bytesStillToStore(infoHash)
+                lowStorage.set(left > 0L && usable != null && usable < left + DISK_FLOOR_BYTES)
+            }
         }
 
         val server = try {
             ensureServer()
         } catch (t: Throwable) {
-            val stillStreaming = unmarkStreaming(infoHash)
+            val stillStreaming = unmarkStreaming(infoHash, background)
             if (!stillStreaming) activeSelections.remove(infoHash, selection)
             if (!stillStreaming) runCatching { engine.pause(infoHash) }
-            onStreamStopped()
+            onStreamStopped(background)
             trySend(errorStatus(source, "Failed to start local stream bridge: ${t.message ?: "unknown error"}"))
             close()
             return@callbackFlow
@@ -251,11 +261,29 @@ class TorrentStreamerImpl @Inject constructor(
             var lastTailProgressBytes = -1L
             /** Basis the high-water mark above was measured against; the moov probe can narrow it. */
             var lastIndexRequiredBytes = -1L
+            var throttled = false
+            var lastResumeSave = System.currentTimeMillis()
+            var lastResumeSaveBytes = -1L
+            var lastDiskSweep = 0L
+            var diskWasLow = false
             while (isActive) {
                 val snap = engine.snapshot(infoHash)
                 if (snap == null) {
                     delay(POLL_INTERVAL_MS)
                     continue
+                }
+                if (snap.isFinished) finishedHashes += infoHash else finishedHashes -= infoHash
+
+                // An offline download gives way to whatever is being watched. Re-evaluated every poll
+                // because playback can start, finish downloading or stop at any point in between.
+                if (background) {
+                    val shouldThrottle = playbackCompetesWith(infoHash)
+                    if (shouldThrottle != throttled) {
+                        throttled = shouldThrottle
+                        runCatching {
+                            engine.setDownloadLimit(infoHash, if (shouldThrottle) WARM_RATE_LIMIT_BYTES else 0)
+                        }
+                    }
                 }
 
                 // Self-heal: a still-running Details prewarm can race in and pause the torrent we're
@@ -272,6 +300,37 @@ class TorrentStreamerImpl @Inject constructor(
                 // payload means peers ARE talking to us (handshakes, metadata, choked-but-connected) —
                 // forcing a fresh announce there would fire spuriously against a swarm that is fine.
                 val now = System.currentTimeMillis()
+
+                // Checkpoint resume data while bytes arrive, so a killed app doesn't re-verify or
+                // re-download gigabytes. Not while verifying: the piece list is still incomplete then.
+                if (!snap.isChecking && !snap.isFinished &&
+                    now - lastResumeSave >= RESUME_SAVE_INTERVAL_MS && snap.downloadedBytes > lastResumeSaveBytes
+                ) {
+                    lastResumeSave = now
+                    lastResumeSaveBytes = snap.downloadedBytes
+                    engine.saveResume(infoHash)
+                }
+
+                // A full disk puts libtorrent in upload-only mode, which looks like a dead swarm. Clear
+                // old cache before that happens, and restart the download once there is room again.
+                if (!snap.isFinished && pollCount % DISK_CHECK_EVERY == 0) {
+                    val usable = cache.usableSpace()
+                    if (usable != null && usable < DISK_FLOOR_BYTES) {
+                        diskWasLow = true
+                        if (now - lastDiskSweep >= DISK_SWEEP_INTERVAL_MS) {
+                            lastDiskSweep = now
+                            scope.launch {
+                                runCatching {
+                                    cache.enforceBudget(protectedSet(), reserveBytes = bytesStillToStore(infoHash))
+                                }
+                            }
+                        }
+                    } else if (diskWasLow) {
+                        diskWasLow = false
+                        engine.clearUploadMode(infoHash)
+                    }
+                }
+
                 if (!snap.isFinished && !snap.isPaused && snap.downloadRate == 0) {
                     if (zeroRateSince == 0L) zeroRateSince = now
                     if (now - zeroRateSince >= STALL_REANNOUNCE_AFTER_MS &&
@@ -439,7 +498,7 @@ class TorrentStreamerImpl @Inject constructor(
                             buildStatus(
                                 source, infoHash, StreamState.BUFFERING,
                                 streamUrl = null, snap = snap, etaSeconds = eta,
-                                decision = decision,
+                                decision = decision, lowStorage = lowStorage.get(),
                             ),
                         )
                     }
@@ -450,7 +509,8 @@ class TorrentStreamerImpl @Inject constructor(
 
         awaitClose {
             pollJob.cancel()
-            val stillStreaming = unmarkStreaming(infoHash)
+            val stillStreaming = unmarkStreaming(infoHash, background)
+            if (!stillStreaming) finishedHashes -= infoHash
             if (!stillStreaming) activeSelections.remove(infoHash, selection)
             if (!stillStreaming) pieceMapCache.remove(infoHash)
             // The flow was cancelled (player left). Pause + persist; keep files in cache.
@@ -458,8 +518,9 @@ class TorrentStreamerImpl @Inject constructor(
                 // A next-episode start can claim this hash after unmarkStreaming() but before this IO
                 // cleanup runs. Recheck live ownership so the old generation never pauses the new one.
                 if (!stillStreaming && !isStreaming(infoHash)) runCatching { engine.pause(infoHash) }
+                if (background) runCatching { engine.setDownloadLimit(infoHash, 0) }
                 cache.touch(infoHash)
-                onStreamStopped()
+                onStreamStopped(background)
             }
         }
     }.flowOn(Dispatchers.IO)
@@ -533,13 +594,13 @@ class TorrentStreamerImpl @Inject constructor(
         ready
     }
 
-    override fun warmHeadReady(infoHash: String): Boolean {
+    override suspend fun warmHeadReady(infoHash: String): Boolean = withContext(Dispatchers.IO) {
         val hash = infoHash.lowercase()
         val head = engine.contiguousHeadBytes(hash)
-        if (head < PREFETCH_HEAD_BYTES) return false
+        if (head < PREFETCH_HEAD_BYTES) return@withContext false
         val ext = engine.selectedFileExt(hash)
         val needsTail = ext in MOOV_CONTAINERS && engine.moovLocation(hash, head).inHead != true
-        return !needsTail || engine.tailAvailable(hash)
+        !needsTail || engine.tailAvailable(hash)
     }
 
     override suspend fun prefetch(
@@ -676,13 +737,19 @@ class TorrentStreamerImpl @Inject constructor(
         cache.clearCache(protectedHashes = protectedSet())
     }
 
-    override fun onMemoryPressure(maxBytes: Long) {
+    override fun isPlaybackDownloading(): Boolean = playbackCompetesWith(null)
+
+    override suspend fun makeRoom(bytes: Long) = withContext(Dispatchers.IO) {
+        runCatching { cache.enforceBudget(protectedSet(), reserveBytes = bytes) }
+        Unit
+    }
+
+    override fun onMemoryPressure() {
         // Fire-and-forget onto IO: onTrimMemory arrives on the main thread, and enforceBudget walks
         // the whole multi-GB cache tree + removes torrents from the native session — an ANR if run
-        // inline. Uses the SET overload (the single-hash one filtered on engine.isActive(), which
-        // excludes every paused-in-session torrent and made pressure eviction a no-op).
+        // inline.
         scope.launch {
-            runCatching { cache.enforceBudget(protectedSet(), maxBytes = maxBytes) }
+            runCatching { cache.enforceBudget(protectedSet()) }
         }
     }
 
@@ -728,14 +795,21 @@ class TorrentStreamerImpl @Inject constructor(
         val episode: Int?,
     )
 
-    private fun markStreaming(infoHash: String) {
+    private fun markStreaming(infoHash: String, background: Boolean) {
         streamingRefs.compute(infoHash) { _, count ->
+            (count ?: AtomicInteger()).also { it.incrementAndGet() }
+        }
+        if (background) return
+        playbackRefs.compute(infoHash) { _, count ->
             (count ?: AtomicInteger()).also { it.incrementAndGet() }
         }
     }
 
     /** Returns true when another collector still owns this hash. */
-    private fun unmarkStreaming(infoHash: String): Boolean {
+    private fun unmarkStreaming(infoHash: String, background: Boolean): Boolean {
+        if (!background) {
+            playbackRefs.computeIfPresent(infoHash) { _, count -> count.takeIf { it.decrementAndGet() > 0 } }
+        }
         var remaining = 0
         var released = false
         streamingRefs.computeIfPresent(infoHash) { _, count ->
@@ -745,6 +819,16 @@ class TorrentStreamerImpl @Inject constructor(
         }
         if (released) engine.releaseStreamingLease(infoHash)
         return remaining > 0
+    }
+
+    private fun playbackCompetesWith(infoHash: String?): Boolean =
+        BandwidthPolicy.playbackNeedsBandwidth(infoHash, playbackRefs.keys, finishedHashes)
+
+    /** Bytes of the selected file not on disk yet. Measured on that one file: a season pack's folder also
+     *  holds other episodes, which would hide how much is still to come. */
+    private fun bytesStillToStore(infoHash: String): Long {
+        val path = engine.filePath(infoHash) ?: return 0L
+        return (engine.fileLength(infoHash) - cache.allocatedBytes(File(path))).coerceAtLeast(0L)
     }
 
     private fun streamingHashes(): Set<String> = streamingRefs.entries
@@ -783,45 +867,36 @@ class TorrentStreamerImpl @Inject constructor(
     }
 
     @Synchronized
-    private fun onStreamStarted() {
-        if (activeStreams.getAndIncrement() == 0) {
-            try {
-                startForegroundService()
-            } catch (t: Throwable) {
-                activeStreams.decrementAndGet()
-                throw t
+    private fun onStreamStarted(background: Boolean) {
+        activeStreams++
+        if (background) return
+        activePlaybacks++
+        if (!serviceStarted) serviceStarted = startForegroundService()
+    }
+
+    @Synchronized
+    private fun onStreamStopped(background: Boolean) {
+        activeStreams = (activeStreams - 1).coerceAtLeast(0)
+        if (!background) {
+            activePlaybacks = (activePlaybacks - 1).coerceAtLeast(0)
+            if (activePlaybacks == 0 && serviceStarted) {
+                serviceStarted = false
+                TorrentStreamService.stop(context)
             }
         }
-    }
-
-    @Synchronized
-    private fun onStreamStopped() {
-        val remaining = activeStreams.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
-        if (remaining == 0) {
-            stopForegroundService()
-            shutdownServerIfIdle()
-        }
-    }
-
-    @Synchronized
-    private fun shutdownServerIfIdle() {
-        if (activeStreams.get() == 0) {
+        if (activeStreams == 0) {
             httpServer?.let { runCatching { it.stop() } }
             httpServer = null
         }
     }
 
-    private fun startForegroundService() {
-        val intent = Intent(context, TorrentStreamService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
-        }
-    }
-
-    private fun stopForegroundService() {
-        context.stopService(Intent(context, TorrentStreamService::class.java))
+    /** Never fatal: Android 12+ refuses this from the background, and the stream works without it. */
+    private fun startForegroundService(): Boolean = try {
+        TorrentStreamService.start(context)
+        true
+    } catch (t: Throwable) {
+        Log.w(TAG, "foreground service not started", t)
+        false
     }
 
     // --- status builders -------------------------------------------------------------------
@@ -853,6 +928,7 @@ class TorrentStreamerImpl @Inject constructor(
         snap: EngineStatus? = engine.snapshot(infoHash),
         etaSeconds: Int? = null,
         decision: StartDecision? = null,
+        lowStorage: Boolean = false,
     ): StreamStatus {
         if (snap == null) return baseStatus(source, state, 0f, streamUrl).copy(infoHash = infoHash)
         return StreamStatus(
@@ -879,6 +955,7 @@ class TorrentStreamerImpl @Inject constructor(
             startupRemainingBytes = decision?.remainingBytes ?: 0L,
             startupFillFraction = decision?.fillFraction ?: 0f,
             isChecking = snap.isChecking,
+            lowStorage = lowStorage,
         )
     }
 
@@ -972,6 +1049,15 @@ class TorrentStreamerImpl @Inject constructor(
         /** How many warmed hashes keep eviction protection at once: the next-episode warm plus one
          *  Details-screen prewarm, which share this singleton. */
         private const val MAX_WARMED_HASHES = 2
+
+        /** How often resume data is written while a file downloads. */
+        private const val RESUME_SAVE_INTERVAL_MS = 60_000L
+
+        /** Below this much free space, old cache is cleared before the disk fills. */
+        private const val DISK_FLOOR_BYTES = 150L * 1024L * 1024L
+        /** Check free space every Nth poll (~5 s), and walk the cache for it at most this often. */
+        private const val DISK_CHECK_EVERY = 10
+        private const val DISK_SWEEP_INTERVAL_MS = 60_000L
 
         /** Poll cadence while waiting for an in-pack warm band to land. Slower than [POLL_INTERVAL_MS]:
          *  this band is fetched from spare capacity and each poll costs a piece-bitfield read. */

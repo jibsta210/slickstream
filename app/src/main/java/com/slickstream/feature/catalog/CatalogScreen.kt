@@ -34,6 +34,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.slickstream.core.model.Genre
 import com.slickstream.core.model.MediaItem
 import com.slickstream.core.model.MediaType
+import com.slickstream.core.model.WatchHistoryItem
+import com.slickstream.feature.home.HeroPlayViewModel
 import com.slickstream.feature.home.HomeUiState
 import com.slickstream.ui.components.ErrorRetry
 import com.slickstream.ui.components.HeroBanner
@@ -50,9 +52,11 @@ fun CatalogScreen(
     mediaType: MediaType,
     onMediaClick: (MediaItem) -> Unit,
     onPlayClick: (MediaItem) -> Unit,
+    onResumeClick: (WatchHistoryItem) -> Unit,
     onCategoryClick: (Int, String) -> Unit,
     modifier: Modifier = Modifier,
     viewModel: CatalogViewModel = hiltViewModel(),
+    heroPlayViewModel: HeroPlayViewModel = hiltViewModel(),
 ) {
     LaunchedEffect(mediaType) { viewModel.load(mediaType) }
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -77,7 +81,7 @@ fun CatalogScreen(
             state = state,
             categories = categories,
             onMediaClick = onMediaClick,
-            onPlayClick = onPlayClick,
+            onPlayClick = { heroPlayViewModel.play(it, onPlayClick, onResumeClick, onMediaClick) },
             onCategoryClick = onCategoryClick,
             modifier = modifier.fillMaxSize(),
         )

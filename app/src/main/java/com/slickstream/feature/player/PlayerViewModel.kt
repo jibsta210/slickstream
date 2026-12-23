@@ -2,12 +2,12 @@ package com.slickstream.feature.player
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem as ExoMediaItem
 import androidx.media3.common.MimeTypes
@@ -31,7 +31,9 @@ import com.google.android.gms.cast.MediaError
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
 import kotlinx.coroutines.CancellationException
 import com.slickstream.core.common.DeviceProfile
+import com.slickstream.core.common.isOnUnmeteredNetwork
 import com.slickstream.core.model.DataResult
+import com.slickstream.core.model.Download
 import com.slickstream.core.model.Episode
 import com.slickstream.core.model.hasAired
 import com.slickstream.core.model.MediaDetails
@@ -64,7 +66,9 @@ import com.slickstream.navigation.NavArg
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -72,9 +76,11 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
@@ -185,7 +191,7 @@ class PlayerViewModel @Inject constructor(
     private val downloadManager: DownloadManager,
     private val diagnostics: com.slickstream.core.diagnostics.Diagnostics,
     private val livePlaybackHolder: com.slickstream.feature.live.LivePlaybackHolder,
-    savedStateHandle: SavedStateHandle,
+    private val savedStateHandle: SavedStateHandle,
 ) : ViewModel() {
 
     /** Compact, secret-free source descriptor for diagnostics breadcrumbs. */
@@ -202,10 +208,13 @@ class PlayerViewModel @Inject constructor(
     private val mediaId: Int = savedStateHandle.get<Int>(NavArg.MEDIA_ID) ?: -1
     private val navSeason: Int? =
         savedStateHandle.get<Int>(NavArg.SEASON)?.takeIf { it >= 0 }
+            ?: if (mediaType == MediaType.TV) 1 else null // a show can't be resolved without an episode
     private val navEpisode: Int? =
         savedStateHandle.get<Int>(NavArg.EPISODE)?.takeIf { it >= 0 }
+            ?: if (mediaType == MediaType.TV) 1 else null
     /** Explicit movie action from details. This is intentionally a nav argument (not inferred from
-     *  progress) so Resume and Start from beginning remain distinct across process recreation. */
+     *  progress). Cleared in the handle once the new session has saved, so a restored process resumes
+     *  that session instead of starting over again. */
     private val startOverRequested: Boolean = savedStateHandle.get<Boolean>(NavArg.START_OVER) == true
 
     // The currently-playing episode. Mutable so in-player navigation (next/previous/auto-advance)
@@ -341,7 +350,33 @@ class PlayerViewModel @Inject constructor(
 
     // --- Internal -----------------------------------------------------------
     private var details: MediaDetails? = null
+    /** What progress rows are saved under. From [details], or the download row when offline. */
+    private var progressItem: MediaItem? = null
+    private val progressGuard = ProgressGuard()
     private var streamJob: Job? = null
+
+    /** The running [load] or episode hop; a newer one always cancels it. */
+    private var episodeJob: Job? = null
+    /** Looks up next/previous coordinates before a hop. */
+    private var navLookupJob: Job? = null
+    /** Bumped by every load/hop, so a source switch still in flight for the old episode gives up. */
+    private var hopGeneration = 0
+    private var subtitleJob: Job? = null
+    /** Reading the saved position before the resume seek; the player's own position is meaningless then. */
+    private var resumeSeekJob: Job? = null
+    private var resumeSeekPending = false
+
+    /** The app left the screen. Every automatic start waits until it is back. */
+    private var appInBackground = false
+    /** Something became ready to play while away: start it on return. */
+    private var startWhenForeground = false
+
+    /** The viewer chose this source by hand, so its audio language is their call. */
+    private var sourcePickedByUser = false
+    private var foreignAudioAdvances = 0
+
+    /** Subtitles were chosen (or turned off) by hand; that outranks the setting for this session. */
+    private var subtitlePickedByUser = false
 
     /** In-flight pre-play validation of a direct source. Cancelled on every new startSource so a
      *  stale probe can't rebind its old URL (or fail over) after the user already switched source. */
@@ -372,6 +407,13 @@ class PlayerViewModel @Inject constructor(
     /** Set once we've fallen back to VLC for the current source, so we don't bounce back to ExoPlayer. */
     private var usingVlcForSource = false
 
+    /** libVLC has no audio-focus handling of its own (ExoPlayer does its own). */
+    private val vlcAudioFocus = LocalAudioFocus(
+        context = appContext,
+        onPause = { vlcPlayer?.playWhenReady = false },
+        onResume = { if (!appInBackground && !_isCasting.value) vlcPlayer?.playWhenReady = true },
+    )
+
     // --- Automatic source failover ---
     /** infoHashes already attempted for THIS title/episode — failover never re-picks one. */
     private val triedInfoHashes = mutableSetOf<String>()
@@ -383,7 +425,7 @@ class PlayerViewModel @Inject constructor(
     /** True from the instant ANY backend transition starts (failover, Exo->VLC switch, manual
      *  selectSource, short-fake failover) until the new source's startSource() runs. EVERY transition
      *  trigger claims it via [beginTransition] FIRST, so two can't interleave within one main-loop drain
-     *  and leave the player half-Exo-half-VLC or double-release it. Reset only in startSource(). */
+     *  and leave the player half-Exo-half-VLC or double-release it. Reset in startSource() and by a load/hop. */
     private var transitionInFlight = false
 
     /** Claim the single transition slot. Returns false if a transition is already running (the caller
@@ -555,7 +597,8 @@ class PlayerViewModel @Inject constructor(
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
-        syncCastPlayback()
+        // Cast loads in the background; a player already running by then still needs its Cast hooks.
+        viewModelScope.launch { if (castManager.awaitContext() != null) syncCastPlayback() }
         load()
     }
 
@@ -580,38 +623,42 @@ class PlayerViewModel @Inject constructor(
     }
 
     private fun load() {
-        viewModelScope.launch {
+        episodeJob?.cancel()
+        navLookupJob?.cancel()
+        hopGeneration++
+        transitionInFlight = false
+        sourcePickedByUser = false
+        foreignAudioAdvances = 0
+        progressGuard.reset()
+        episodeJob = viewModelScope.launch {
             // OFFLINE FIRST — before ANY network call. If this exact title/episode is fully downloaded
             // AND the file is on disk, play it straight from local storage. This MUST precede
             // getDetails(): on a plane getDetails() fails ("Can't reach TMDB") and would return before we
             // ever checked for the download. The download row carries title/poster, so no TMDB needed.
             _uiState.value = PlayerUiState.Buffering(0, 0, 0, "Loading…")
-            val completed = downloadManager.completedDownload(mediaId, mediaType, currentSeason, currentEpisode)
-            // Revalidate the file is actually on disk AND roughly the expected size — a truncated/partial
-            // file (interrupted copy, cleared cache) must fall through to online resolution, not play junk.
-            val offlineFile = completed?.filePath?.let { java.io.File(it) }
-                ?.takeIf { it.exists() && (completed.totalBytes <= 0 || it.length() >= completed.totalBytes * 0.99) }
-            if (completed != null && offlineFile != null) {
-                _title.value = buildOfflineTitle(completed)
-                _backdropUrl.value = completed.backdropUrl ?: completed.posterUrl
-                // Best-effort online extras — episode list / similar / subtitles. Each fails silently
-                // offline; playback does not depend on any of them.
-                viewModelScope.launch { runCatching { loadEpisodeList() } }
-                val offline = StreamSource(
-                    title = "Downloaded",
-                    magnetUri = "",
-                    infoHash = "offline:$mediaId:${currentSeason ?: -1}:${currentEpisode ?: -1}",
-                    quality = completed.quality,
-                    sizeBytes = offlineFile.length(),
-                    seeders = null,
-                    provider = "Downloads",
-                    directUrl = android.net.Uri.fromFile(offlineFile).toString(),
-                    isOffline = true,
-                )
-                _sources.value = listOf(offline)
-                triedInfoHashes.clear()
-                failoverCount = 0
-                startSource(offline)
+            val prior = runCatching {
+                libraryRepository.getProgress(mediaId, mediaType, currentSeason, currentEpisode)
+            }.getOrNull()
+            ensureActive()
+            progressGuard.begin(prior)
+            loadSubtitlePreference()
+            val offline = offlineSourceFor(currentSeason, currentEpisode)
+            ensureActive()
+            if (offline != null) {
+                startOffline(offline)
+                // Best-effort online extras — episode list / similar / subtitles. Playback does not
+                // depend on any of them.
+                viewModelScope.launch {
+                    loadEpisodeList()
+                    if (details != null) return@launch
+                    val d = (catalogRepository.getDetails(mediaId, mediaType) as? DataResult.Success)?.data
+                        ?: return@launch
+                    details = d
+                    progressItem = d.item
+                    fetchSubtitles(d)
+                    loadEpisodeList()
+                    if (isMovie) loadSimilarMovies()
+                }
                 return@launch
             }
 
@@ -623,18 +670,22 @@ class PlayerViewModel @Inject constructor(
                     return@launch
                 }
             }
+            ensureActive()
             details = d
+            progressItem = d.item
             _title.value = buildTitle(d)
             _backdropUrl.value = d.item.backdropUrl ?: d.item.posterUrl
-            viewModelScope.launch { loadSubtitles(d) }
+            fetchSubtitles(d)
             viewModelScope.launch { loadEpisodeList() }
             if (isMovie) viewModelScope.launch { loadSimilarMovies() }
 
             _uiState.value = PlayerUiState.Buffering(0, 0, 0, "Finding sources…")
-            val list = when (val r = sourceRepository.resolve(d, currentSeason, currentEpisode)) {
-                is DataResult.Success -> r.data
+            val result = sourceRepository.resolve(d, currentSeason, currentEpisode)
+            ensureActive()
+            val list = when (result) {
+                is DataResult.Success -> result.data
                 is DataResult.Error -> {
-                    _uiState.value = PlayerUiState.Error(r.message)
+                    _uiState.value = PlayerUiState.Error(result.message)
                     return@launch
                 }
             }
@@ -658,22 +709,119 @@ class PlayerViewModel @Inject constructor(
             // Start-over deliberately ignores the old release as well as its old timestamp. Resume may
             // reuse an exact release only when it is actually cached on THIS device and still satisfies
             // this TV's quality/decoder gates.
-            val best = if (startOverRequested) {
+            val best = if (startOverSessionPositionMs != null) {
                 diagnostics.breadcrumb("player startOver=true")
                 pickPreferred(list, networkQualityPreference())
             } else {
                 pickResumeOrPreferred(list, currentSeason, currentEpisode)
             }
+            ensureActive()
             startSource(best)
         }
     }
 
+    /** The completed download of this title/episode as a playable source, or null. */
+    private suspend fun offlineSourceFor(season: Int?, episode: Int?): Pair<Download, StreamSource>? {
+        val row = downloadManager.completedDownload(mediaId, mediaType, season, episode) ?: return null
+        // Revalidate the file is actually on disk AND roughly the expected size — a truncated/partial
+        // file (interrupted copy, cleared cache) must fall through to online resolution, not play junk.
+        val file = row.filePath?.let { java.io.File(it) } ?: return null
+        val size = withContext(Dispatchers.IO) { if (file.exists()) file.length() else -1L }
+        if (size < 0L || (row.totalBytes > 0 && size < row.totalBytes * 0.99)) return null
+        return row to StreamSource(
+            title = "Downloaded",
+            magnetUri = "",
+            infoHash = "offline:$mediaId:${season ?: -1}:${episode ?: -1}",
+            quality = row.quality,
+            sizeBytes = size,
+            seeders = null,
+            provider = "Downloads",
+            directUrl = Uri.fromFile(file).toString(),
+            isOffline = true,
+        )
+    }
+
+    private fun startOffline(offline: Pair<Download, StreamSource>) {
+        val (row, source) = offline
+        if (progressItem == null) {
+            progressItem = MediaItem(
+                id = mediaId, mediaType = mediaType, title = row.title, overview = row.overview,
+                posterUrl = row.posterUrl, backdropUrl = row.backdropUrl, voteAverage = 0.0, releaseDate = null,
+            )
+        }
+        _title.value = buildOfflineTitle(row)
+        _backdropUrl.value = row.backdropUrl ?: row.posterUrl
+        _sources.value = listOf(source)
+        triedInfoHashes.clear()
+        failoverCount = 0
+        directFailoverCount = 0
+        startSource(source)
+    }
+
+    // --- Leaving and returning to the app ------------------------------------
+
+    /** The app left the screen (Home, screensaver, closed floating window). A TV being cast to plays on. */
+    fun onBackgrounded() {
+        appInBackground = true
+        val local: Player? = vlcPlayer ?: _player.value
+        if (!_isCasting.value && local != null) {
+            // Still loading: let it begin on return, as it would have.
+            if (!hasReachedPlaying && local.playWhenReady) startWhenForeground = true
+            local.playWhenReady = false
+        }
+        saveProgressNow()
+    }
+
+    /** Back on screen. What was playing stays paused; only a start we held back goes ahead. */
+    fun onForegrounded() {
+        appInBackground = false
+        val start = startWhenForeground
+        startWhenForeground = false
+        if (start && !_isCasting.value && !castManager.isConnected()) {
+            val local: Player? = vlcPlayer ?: _player.value
+            local?.playWhenReady = true
+        }
+    }
+
+    /** Start new media, unless the TV is playing it or the app is off screen. */
+    private fun autoPlay(player: Player) {
+        val local = !_isCasting.value && !castManager.isConnected()
+        player.playWhenReady = local && !appInBackground
+        startWhenForeground = local && appInBackground
+    }
+
+    /** A delay that only counts while the app is on screen: a held-back player can't make progress. */
+    private suspend fun delayInForeground(ms: Long) {
+        var left = ms
+        while (left > 0L) {
+            val step = minOf(left, 500L)
+            delay(step)
+            if (!appInBackground) left -= step
+        }
+    }
+
+    /** Stop the outgoing media but keep the player and its video surface for the next one. */
+    private fun quiesceLocalPlayer() {
+        currentMediaUrl = null
+        // stop() first: clearing a live playlist would report "ended".
+        _player.value?.let {
+            it.playWhenReady = false
+            it.stop()
+            it.clearMediaItems()
+        }
+        vlcPlayer?.playWhenReady = false
+    }
+
     /** Switch to a different quality/source, keeping the previous download cached. */
-    fun selectSource(source: StreamSource) {
+    fun selectSource(source: StreamSource) = switchSource(source, byUser = true)
+
+    private fun switchSource(source: StreamSource, byUser: Boolean) {
         if (source.infoHash == _currentSource.value?.infoHash) return
         // Claim the single transition slot so a manual switch can't race an in-flight auto-failover /
         // VLC switch and double-tear-down the player (a real crash path). startSource() releases it.
         if (!beginTransition()) return
+        sourcePickedByUser = byUser
+        val generation = hopGeneration
         // A source switch clears any pending hint; startSource() re-arms it for the new source.
         _suggestSmaller.value = false
         viewModelScope.launch {
@@ -681,7 +829,10 @@ class PlayerViewModel @Inject constructor(
             saveProgressNow()
             bufferWatchdogJob?.cancel()
             rebufferWatchdogJob?.cancel()   // a pending downshift must not fire into the new source's teardown
+            // The old media must not play on, or report states, while the new source connects.
+            quiesceLocalPlayer()
             stopActiveStream(removeFiles = false)
+            if (generation != hopGeneration) return@launch   // the user moved to another episode
             startSource(source)
         }
     }
@@ -693,7 +844,7 @@ class PlayerViewModel @Inject constructor(
     fun switchToSmaller() {
         val smaller = findSmallerHealthySource()
         _suggestSmaller.value = false
-        if (smaller != null) selectSource(smaller)
+        if (smaller != null) switchSource(smaller, byUser = false)
     }
 
     /** Dismiss the smaller-stream hint without switching. Won't reappear for this source. */
@@ -750,7 +901,7 @@ class PlayerViewModel @Inject constructor(
         val smaller = findSmallerHealthySource() ?: return
         rebufferWatchdogJob?.cancel()
         _rebuffering.value = null
-        selectSource(smaller)
+        switchSource(smaller, byUser = false)
     }
 
     private suspend fun networkQualityPreference(): QualityPreference {
@@ -822,15 +973,7 @@ class PlayerViewModel @Inject constructor(
         return preferred
     }
 
-    private fun isOnUnmeteredNetwork(): Boolean {
-        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return true
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return true
-        // Authoritative: the system's own "not metered" signal (handles metered Wi-Fi correctly).
-        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) return true
-        // Wi-Fi / Ethernet use the "Wi-Fi" cap; cellular uses the mobile-data cap.
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-    }
+    private fun isOnUnmeteredNetwork(): Boolean = appContext.isOnUnmeteredNetwork()
 
     private fun startSource(source: StreamSource) {
         if (_isCasting.value) {
@@ -841,7 +984,11 @@ class PlayerViewModel @Inject constructor(
             _castConnecting.value = true
         }
         _currentSource.value = source
+        // Every file of a season pack has the same stream URL, so a stale one would look already loaded.
+        currentMediaUrl = null
         hasSeekedToResume = false
+        resumeSeekJob?.cancel()
+        resumeSeekPending = false
         activeInfoHash = source.infoHash
         // Attached to any subsequent Crashlytics report without exposing a title/hash/token. If a
         // native/device decoder still terminates one model, the last attempted quality + device tier
@@ -863,6 +1010,8 @@ class PlayerViewModel @Inject constructor(
         // through releaseLocalPlayer. The failover path already released it, so this is then a no-op.
         usingVlcForSource = false
         releaseVlcPlayer()
+        // Known to need libVLC: load it off the main thread while the stream connects.
+        if (!source.playable) viewModelScope.launch { vlcEngine.warm() }
         // Deliberately does NOT touch the next-episode warm. This runs on every source start, including
         // a mid-episode failover or manual source switch at 85-95% — exactly when the warm is in flight.
         // Blanket-cancelling it there dropped a half-warmed torrent's bytes AND burned its one-shot
@@ -1015,7 +1164,7 @@ class PlayerViewModel @Inject constructor(
         if (_currentSource.value?.isOffline == true) return
         bufferWatchdogJob?.cancel()
         bufferWatchdogJob = viewModelScope.launch {
-            delay(DIRECT_STARTUP_TIMEOUT_MS)
+            delayInForeground(DIRECT_STARTUP_TIMEOUT_MS)
             if (_uiState.value !is PlayerUiState.Playing && !_isCasting.value) {
                 if (!failoverToNext()) {
                     _uiState.value = PlayerUiState.Error("Couldn't start any source for this title.")
@@ -1035,7 +1184,7 @@ class PlayerViewModel @Inject constructor(
         // Offline file:// has nowhere to switch to and can decode slowly on a cold codec — never nag it.
         if (_currentSource.value?.isOffline == true) return
         firstFrameWatchdogJob = viewModelScope.launch {
-            delay(FIRST_FRAME_TIMEOUT_MS)
+            delayInForeground(FIRST_FRAME_TIMEOUT_MS)
             if (firstFrameRendered ||
                 _uiState.value !is PlayerUiState.Playing ||
                 _isCasting.value ||
@@ -1135,8 +1284,9 @@ class PlayerViewModel @Inject constructor(
      * ranked list the original auto-pick used (same quality cap + size pref), skipping every hash we
      * already tried — so a dead/fake-seeded swarm, a missing-moov mp4, or an unplayable container
      * self-heals to a real source instead of spinning or dead-ending on a manual "Other streams".
+     * [preferMultiAudio] looks at healthy multi-language releases first (searching for a dub).
      */
-    private suspend fun failoverToNext(): Boolean {
+    private suspend fun failoverToNext(preferMultiAudio: Boolean = false): Boolean {
         if (transitionInFlight) return true
         val remaining = _sources.value.filter { it.infoHash !in triedInfoHashes }
         if (remaining.isEmpty()) return false
@@ -1155,19 +1305,28 @@ class PlayerViewModel @Inject constructor(
         // leaves the guard stuck). Synchronous, before any suspension, so two triggers can't both fire.
         if (!beginTransition()) return true
         if (leavingDirect) directFailoverCount++ else failoverCount++
+        sourcePickedByUser = false
+        val generation = hopGeneration
+        val pool = if (preferMultiAudio) {
+            remaining.filter { it.multiAudio && (it.isDirect || (it.seeders ?: 0) >= MIN_SEEDERS) }.ifEmpty { remaining }
+        } else {
+            remaining
+        }
         // currentNetworkMaxTier is already display-clamped by pickPreferred; clamp the fallback read too.
         val pref = currentNetworkMaxTier ?: minOf(networkQualityPreference().maxTier, deviceProfile.maxDisplayTier)
         val sizePref = settingsRepository.current().streamSize
+        // A hop started meanwhile owns the player (and the transition slot) now.
+        if (generation != hopGeneration) return true
         // Prefer another DIRECT (RD/file-server) link before dropping to a torrent — an expired/revoked
         // RD URL mid-stream should retry the next INSTANT RD source, not silently downshift to a slow
         // swarm (StreamPicker ranks by seeders, which directs have 0 of, so a torrent always won). Mirrors
         // the file-server-first pickPreferred(). Falls through to the torrent health-pick only when no
         // untried direct remains — the correct final fallback.
-        val direct = StreamPicker.pickDirect(remaining, pref, deviceProfile.isLowPower)
+        val direct = StreamPicker.pickDirect(pool, pref, deviceProfile.isLowPower)
         val next = if (direct != null) {
             direct
         } else {
-            StreamPicker.pick(remaining, pref, sizePref, deviceProfile.isLowPower) ?: remaining.first()
+            StreamPicker.pick(pool, pref, sizePref, deviceProfile.isLowPower) ?: pool.first()
         }
         _suggestSmaller.value = false
         diagnostics.event(
@@ -1193,6 +1352,7 @@ class PlayerViewModel @Inject constructor(
         // Keep the just-failed partial in cache, then tear the poisoned player down so ensurePlayer()
         // rebuilds a clean one on the new URL. startSource() re-arms failoverInFlight = false.
         stopActiveStream(removeFiles = false)
+        if (generation != hopGeneration) return true
         releaseLocalPlayer()
         startSource(next)
         return true
@@ -1227,6 +1387,7 @@ class PlayerViewModel @Inject constructor(
         // native player and crash.
         val outgoingVlc = vlcPlayer
         vlcPlayer = null
+        vlcAudioFocus.release()
         if (!_isCasting.value) _currentPlayer.value = null
         outgoingVlc?.let { v ->
             viewModelScope.launch { try { delay(80) } finally { runCatching { v.release() } } }
@@ -1252,6 +1413,15 @@ class PlayerViewModel @Inject constructor(
                 etaSeconds = etaToResume(status),
                 payloadRateBytes = status.payloadRateBytes,
             )
+        }
+        // This file can't fit on the device. Take a smaller release if there is one, else play on: the
+        // part being watched may still fit.
+        if (status.lowStorage && status.streamUrl == null && !hasReachedPlaying) {
+            findSmallerHealthySource()?.let { smaller ->
+                diagnostics.breadcrumb("lowStorage -> smaller source")
+                selectSource(smaller)
+                return
+            }
         }
         val url = status.streamUrl
         if (url != null) {
@@ -1302,6 +1472,7 @@ class PlayerViewModel @Inject constructor(
             status.startupBlocker == StartupBlocker.MOOV_INDEX ->
                 "Head buffered — fetching this MP4's index…"
             status.startupBlocker == StartupBlocker.PLAYHEAD -> "Buffering at your resume point…"
+            status.lowStorage -> "Storage is almost full. Buffering…"
             else -> "Buffering…"
         }
         _uiState.value = PlayerUiState.Buffering(
@@ -1486,7 +1657,7 @@ class PlayerViewModel @Inject constructor(
             existing.setMediaItem(buildMediaItem(url))
             existing.prepare()
             // While casting, keep the local surface paused and push the new source to the TV.
-            existing.playWhenReady = !_isCasting.value && !castManager.isConnected()
+            autoPlay(existing)
             sourceErrorRetries = 0
             currentMediaUrl = url
             switchingEpisode = false   // new media bound -> resume progress saves (for the new episode)
@@ -1569,6 +1740,15 @@ class PlayerViewModel @Inject constructor(
         val exo = ExoPlayer.Builder(appContext, renderers)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
+            // Pause for calls and other media apps, and when headphones are unplugged.
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .build(),
+                /* handleAudioFocus= */ true,
+            )
+            .setHandleAudioBecomingNoisy(true)
             .build().apply {
                 // Dual/multi-audio releases: prefer the user's language (English by default) and let
                 // ExoPlayer auto-detect it. Set before prepare so the FIRST track selection honours it
@@ -1585,7 +1765,7 @@ class PlayerViewModel @Inject constructor(
                     .build()
                 setMediaItem(buildMediaItem(url))
                 prepare()
-                playWhenReady = !_isCasting.value && !castManager.isConnected()
+                autoPlay(this)
             }
         sourceErrorRetries = 0
         currentMediaUrl = url
@@ -1658,17 +1838,21 @@ class PlayerViewModel @Inject constructor(
                                 val durMs = exo.duration.takeIf { it > 0L } ?: 0L
                                 val hash = activeInfoHash
                                 val total = hash?.let { torrentStreamer.fileLength(it) } ?: 0L
-                                // Byte offset the player is reading (duration-proportional estimate).
-                                val byteAtHead = if (hash != null && durMs > 0L && total > 0L) {
-                                    val approxByte = (total.toDouble() * (posMs.toDouble() / durMs)).toLong()
-                                    torrentStreamer.isByteAvailable(hash, approxByte)
-                                } else null
-                                diagnostics.breadcrumb(
-                                    "STALL pos=${posMs / 1000}s bufAhead=${bufAheadMs}ms " +
-                                        "pieceOnDisk=$byteAtHead prog=${latestStatus?.progress} " +
-                                        "rate=${latestStatus?.downloadRateBytes} " +
-                                        "seeds=${latestStatus?.seeders} vlc=$usingVlcForSource",
-                                )
+                                val swarm = "prog=${latestStatus?.progress} " +
+                                    "rate=${latestStatus?.downloadRateBytes} " +
+                                    "seeds=${latestStatus?.seeders} vlc=$usingVlcForSource"
+                                // Off-main: asking libtorrent blocks, longest of all during a stall.
+                                viewModelScope.launch(Dispatchers.IO) {
+                                    // Byte offset the player is reading (duration-proportional estimate).
+                                    val byteAtHead = if (hash != null && durMs > 0L && total > 0L) {
+                                        val approxByte = (total.toDouble() * (posMs.toDouble() / durMs)).toLong()
+                                        torrentStreamer.isByteAvailable(hash, approxByte)
+                                    } else null
+                                    diagnostics.breadcrumb(
+                                        "STALL pos=${posMs / 1000}s bufAhead=${bufAheadMs}ms " +
+                                            "pieceOnDisk=$byteAtHead $swarm",
+                                    )
+                                }
                             }
                             // Mid-playback stall: keep the frozen frame + Playing state, but raise the
                             // small "buffering ~Xs" badge so it never looks permanently frozen. ETA is
@@ -1681,6 +1865,7 @@ class PlayerViewModel @Inject constructor(
                         }
                     }
                     Player.STATE_ENDED -> {
+                        if (switchingEpisode) return   // the outgoing episode, already dealt with
                         // End-of-file is stronger than the player's occasionally-imprecise 99.x%
                         // position. Persist a completed -> started transition before auto-advancing so
                         // another device can never rank the outgoing episode above the next one.
@@ -1748,14 +1933,23 @@ class PlayerViewModel @Inject constructor(
                         val declared = langs.mapNotNull { AudioTrackChoice.normalizeCode(it) }
                         val confidentlyForeign =
                             declared.size == langs.size && declared.none { it == want }
+                        val original = AudioTrackChoice.normalizeCode(details?.item?.originalLanguage)
                         if (confidentlyForeign &&
-                            _sources.value.any { it.infoHash !in triedInfoHashes }
+                            _sources.value.any { it.infoHash !in triedInfoHashes } &&
+                            ForeignAudioPolicy.shouldAdvance(
+                                declared, original, sourcePickedByUser, foreignAudioAdvances,
+                            )
                         ) {
+                            foreignAudioAdvances++
                             diagnostics.event(
                                 "player_foreign_audio_advance",
                                 mapOf("langs" to declared.distinct().joinToString(","), "source" to _currentSource.value.diagTag()),
                             )
-                            viewModelScope.launch { failoverToNext() }
+                            viewModelScope.launch {
+                                failoverToNext(
+                                    preferMultiAudio = ForeignAudioPolicy.isOriginalAudio(declared, original),
+                                )
+                            }
                             return
                         }
                     }
@@ -1830,10 +2024,7 @@ class PlayerViewModel @Inject constructor(
                             payloadRateBytes = 0,
                             label = "Reconnecting…",
                         )
-                        viewModelScope.launch {
-                            delay(SOURCE_RETRY_BACKOFF_MS * sourceErrorRetries)
-                            if (_player.value === p) runCatching { p.prepare(); p.playWhenReady = true }
-                        }
+                        rePrepareAfterBackoff(p)
                         return
                     }
                     // STARTUP failure (a dead link that never played) OR retries exhausted: a 403/404/
@@ -1869,12 +2060,7 @@ class PlayerViewModel @Inject constructor(
                         payloadRateBytes = 0,
                         label = "Reconnecting…",
                     )
-                    viewModelScope.launch {
-                        delay(SOURCE_RETRY_BACKOFF_MS * sourceErrorRetries)
-                        // Skip if a backend switch released/replaced this exact player during the backoff
-                        // (identity check) — re-preparing a torn-down player is a crash path.
-                        if (_player.value === p) runCatching { p.prepare(); p.playWhenReady = true }
-                    }
+                    rePrepareAfterBackoff(p)
                 } else if (isParse && !usingVlcForSource && !_isCasting.value && currentMediaUrl != null) {
                     // ExoPlayer can't parse/decode this container/codec even after retries (e.g. an
                     // XviD/AVI the codec heuristic didn't catch). Hand the SAME source to the libVLC
@@ -1903,9 +2089,24 @@ class PlayerViewModel @Inject constructor(
         playerListener = listener
         _player.value = exo
         if (!_isCasting.value) _currentPlayer.value = exo
-        if (preferredSubCode != null) applyPreferredSub()
+        applyPreferredSub()
         startProgressTicker()
         syncCastPlayback()
+    }
+
+    private fun rePrepareAfterBackoff(p: ExoPlayer) {
+        val url = currentMediaUrl
+        viewModelScope.launch {
+            delay(SOURCE_RETRY_BACKOFF_MS * sourceErrorRetries)
+            // Skip if a backend switch released/replaced this exact player during the backoff
+            // (identity check) — re-preparing a torn-down player is a crash path. Same if it has been
+            // handed other media meanwhile.
+            if (_player.value !== p || url == null || currentMediaUrl != url) return@launch
+            runCatching {
+                p.prepare()
+                if (!appInBackground) p.playWhenReady = true
+            }
+        }
     }
 
     /**
@@ -1964,7 +2165,8 @@ class PlayerViewModel @Inject constructor(
         vlc.setPreferredAudioLanguages(AudioTrackChoice.vlcPreferenceList(preferredAudioCode))
         vlc.setMediaItem(buildMediaItem(url), startPositionMs)
         vlc.prepare()
-        vlc.playWhenReady = !_isCasting.value && !castManager.isConnected()
+        applyVlcSubtitle(vlc)
+        autoPlay(vlc)
         currentMediaUrl = url
         switchingEpisode = false   // new media bound (VLC) -> resume progress saves
         if (!_isCasting.value) _currentPlayer.value = vlc
@@ -2026,6 +2228,7 @@ class PlayerViewModel @Inject constructor(
                     }
                 }
                 Player.STATE_ENDED -> {
+                    if (switchingEpisode) return
                     if (mediaType == MediaType.TV && _hasNext.value) {
                         autoAdvanceNextEpisode()
                     } else {
@@ -2048,6 +2251,15 @@ class PlayerViewModel @Inject constructor(
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (!isPlaying) saveProgressNow()
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (vlcPlayer !== vlc) return
+            if (playWhenReady) {
+                if (!vlcAudioFocus.acquire()) vlc.playWhenReady = false
+            } else if (!vlcAudioFocus.waitingToResume) {
+                vlcAudioFocus.release()
+            }
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -2097,41 +2309,50 @@ class PlayerViewModel @Inject constructor(
 
     /** Release the VLC fallback player, if any. */
     private fun releaseVlcPlayer() {
+        vlcAudioFocus.release()
         vlcPlayer?.let { runCatching { it.release() } }
         vlcPlayer = null
     }
 
     // --- Subtitles ----------------------------------------------------------
 
-    private suspend fun loadSubtitles(d: MediaDetails) {
+    private suspend fun loadSubtitlePreference() {
         val settings = settingsRepository.current()
+        if (subtitlePickedByUser) return   // carry the viewer's own choice into the next episode
         preferredSubCode = if (settings.subtitlesEnabled) settings.subtitleLanguage.code else null
-        val subs = subtitleRepository.fetch(d, currentSeason, currentEpisode)
-        _subtitles.value = subs
-        subtitleConfigs = subs.map(::buildSubConfig)
-        // If the player already started before subs arrived, re-attach them at the live position.
-        val exo = _player.value ?: return
-        val url = currentMediaUrl ?: return
-        if (subtitleConfigs.isNotEmpty()) {
-            val pos = exo.currentPosition
-            exo.setMediaItem(buildMediaItem(url), pos)
-            exo.prepare()
+    }
+
+    /** Fetch external subtitles for the CURRENT episode and attach them to whichever player is live. */
+    private fun fetchSubtitles(d: MediaDetails) {
+        subtitleJob?.cancel()
+        val season = currentSeason
+        val episode = currentEpisode
+        subtitleJob = viewModelScope.launch {
+            loadSubtitlePreference()
+            val subs = subtitleRepository.fetch(d, season, episode)
+            ensureActive()
+            if (currentSeason != season || currentEpisode != episode) return@launch
+            // An empty answer (or a failed refresh) leaves whatever is attached alone.
+            if (subs.isNotEmpty()) {
+                _subtitles.value = subs
+                subtitleConfigs = subs.map(::buildSubConfig)
+                // If the player already started before subs arrived, re-attach them at the live position.
+                val exo = _player.value
+                val url = currentMediaUrl
+                if (exo != null && url != null && exo.playbackState != Player.STATE_ENDED) {
+                    exo.setMediaItem(buildMediaItem(url), exo.currentPosition)
+                    exo.prepare()
+                }
+            }
+            applyPreferredSub()
         }
-        if (preferredSubCode != null) applyPreferredSub()
     }
 
     /** Pick an external/embedded subtitle track (null = turn subtitles off). */
     fun selectSubtitle(track: SubtitleTrack?) {
-        val exo = _player.value ?: return
-        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().apply {
-            if (track == null) {
-                setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-            } else {
-                setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                setPreferredTextLanguage(track.languageCode)
-            }
-        }.build()
-        _currentSubtitle.value = track
+        subtitlePickedByUser = true
+        preferredSubCode = track?.languageCode
+        applyPreferredSub()
     }
 
     /**
@@ -2326,27 +2547,27 @@ class PlayerViewModel @Inject constructor(
 
     /** Re-query the subtitle addon (the in-player "search") and re-attach to the live player. */
     fun refreshSubtitles() {
-        val d = details ?: return
-        viewModelScope.launch {
-            val subs = subtitleRepository.fetch(d, currentSeason, currentEpisode)
-            _subtitles.value = subs
-            subtitleConfigs = subs.map(::buildSubConfig)
-            val exo = _player.value ?: return@launch
-            val url = currentMediaUrl ?: return@launch
-            exo.setMediaItem(buildMediaItem(url), exo.currentPosition)
-            exo.prepare()
-            _currentSubtitle.value?.let { selectSubtitle(it) }
-        }
+        fetchSubtitles(details ?: return)
     }
 
+    /** Show the wanted subtitle language on the active player, or none. */
     private fun applyPreferredSub() {
-        val code = preferredSubCode ?: return
+        val code = preferredSubCode
+        _currentSubtitle.value = code?.let { c -> _subtitles.value.firstOrNull { it.languageCode.equals(c, true) } }
+        vlcPlayer?.let { applyVlcSubtitle(it); return }
         val exo = _player.value ?: return
+        if (code == null && !subtitlePickedByUser) return
         exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .setPreferredTextLanguage(code)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, code == null)
+            .apply { if (code != null) setPreferredTextLanguage(code) }
             .build()
-        _currentSubtitle.value = _subtitles.value.firstOrNull { it.languageCode.equals(code, true) }
+    }
+
+    /** libVLC takes subtitle files directly. With subtitles wanted but no file for the language, leave
+     *  whatever track the video itself carries. */
+    private fun applyVlcSubtitle(vlc: VlcPlayer) {
+        val track = _currentSubtitle.value
+        if (track != null || preferredSubCode == null) vlc.setSubtitle(track?.url)
     }
 
     private fun buildMediaItem(url: String): ExoMediaItem {
@@ -2451,7 +2672,7 @@ class PlayerViewModel @Inject constructor(
         castLoadJob = viewModelScope.launch {
             try {
                 castManager.startHosting()
-                val startPosition = if (fromPositionMs > 0L || hasSeekedToResume) fromPositionMs else {
+                val startPosition = if (fromPositionMs > 0L || resumeSettled) fromPositionMs else {
                     startOverSessionPositionMs ?: libraryRepository.getProgress(
                         mediaId, mediaType, currentSeason, currentEpisode,
                     )?.takeIf { !it.isFinished }?.positionMs ?: 0L
@@ -2638,9 +2859,16 @@ class PlayerViewModel @Inject constructor(
         _castConnecting.value = false
         castManager.stopHosting()
         val local = vlcPlayer ?: _player.value
-        hasSeekedToResume = true
-        local?.seekTo(resumePos)
-        local?.playWhenReady = true
+        if (switchingEpisode) {
+            // Between episodes: the position belongs to the one being left.
+        } else if (resumePos > 0L || resumeSettled) {
+            hasSeekedToResume = true
+            local?.seekTo(resumePos)
+        } else if (local != null && local.playbackState == Player.STATE_READY) {
+            // Cast failed before the saved position was read: resume as if it had never been tried.
+            maybeSeekToResume(local)
+        }
+        local?.playWhenReady = !appInBackground
         _currentPlayer.value = local
         if (local is VlcPlayer) refreshVlcAudioTracks(local)
         else _player.value?.let { publishAudioTracks(exoAudioTracks(it.currentTracks)) }
@@ -2686,6 +2914,9 @@ class PlayerViewModel @Inject constructor(
         return (posMs.toFloat() / durationMs).coerceIn(0f, 0.98f)
     }
 
+    /** The resume seek for this source has been made (or found unnecessary). */
+    private val resumeSettled: Boolean get() = hasSeekedToResume && !resumeSeekPending
+
     private fun maybeSeekToResume(player: Player) {
         if (hasSeekedToResume) return
         hasSeekedToResume = true
@@ -2696,11 +2927,13 @@ class PlayerViewModel @Inject constructor(
             if (sessionPosition > 0L) player.seekTo(sessionPosition) else player.seekTo(0L)
             return
         }
-        viewModelScope.launch {
+        resumeSeekPending = true
+        resumeSeekJob = viewModelScope.launch {
             val saved = libraryRepository.getProgress(mediaId, mediaType, currentSeason, currentEpisode)
             if (saved != null && !saved.isFinished && saved.positionMs > 0) {
                 player.seekTo(saved.positionMs)
             }
+            resumeSeekPending = false
         }
     }
 
@@ -2772,7 +3005,7 @@ class PlayerViewModel @Inject constructor(
         // plane — which left `details` null and this hand-off a silent no-op for every download:
         // press the button, nothing happens. The tile fetches its own details by id + type; all the
         // seed needs from here is the identity, and the title only labels the tile.
-        val item = details?.item ?: MediaItem(
+        val item = details?.item ?: progressItem ?: MediaItem(
             id = mediaId, mediaType = mediaType, title = _title.value, overview = "",
             posterUrl = null, backdropUrl = _backdropUrl.value, voteAverage = 0.0, releaseDate = null,
         )
@@ -2790,14 +3023,16 @@ class PlayerViewModel @Inject constructor(
         return true
     }
 
-    private fun progressSnapshot(updatedAt: Long = System.currentTimeMillis()): Pair<MediaItem, PlaybackProgress>? {
+    private fun progressSnapshot(): Pair<MediaItem, PlaybackProgress>? {
         // While hopping episodes the (reused) player still holds the OUTGOING episode's position until
         // the new media item is bound — never persist in that window, or it lands under the new key.
         if (switchingEpisode) return null
         // During Cast, the phone is paused. Save the receiver's progress, never that stale position.
         if (_isCasting.value && _castConnecting.value) return null
+        // Still at 0:00-ish, about to jump to the resume point: saving now would lose that point.
+        if (!_isCasting.value && resumeSeekPending) return null
         val p: Player = (if (_isCasting.value) castNativePlayer ?: castPlayer else vlcPlayer ?: _player.value) ?: return null
-        val d = details ?: return null
+        val item = progressItem ?: return null
         val position = p.currentPosition
         if (position <= 0L) return null
         // duration is C.TIME_UNSET (negative) until the container tail (mp4 moov / mkv cues) is
@@ -2806,7 +3041,6 @@ class PlayerViewModel @Inject constructor(
         // the real duration once the player learns it. (This was the TV "forgot my spot" bug.)
         val rawDuration = p.duration
         val duration = if (rawDuration > 0L) rawDuration else 0L
-        val item: MediaItem = d.item
         val progress = PlaybackProgress(
             mediaId = mediaId,
             mediaType = mediaType,
@@ -2814,17 +3048,23 @@ class PlayerViewModel @Inject constructor(
             episode = currentEpisode,
             positionMs = position,
             durationMs = duration,
-            updatedAt = updatedAt,
-            infoHash = activeInfoHash,
+            updatedAt = progressGuard.stamp(),
+            infoHash = progressInfoHash(),
         )
         return item to progress
     }
+
+    /** A downloaded file has no release of its own to resume from; keep the one already stored. */
+    private fun progressInfoHash(): String? =
+        if (_currentSource.value?.isOffline == true) progressGuard.savedInfoHash else activeInfoHash
 
     private fun saveProgressNow() {
         val (item, progress) = progressSnapshot() ?: return
         if (startOverSessionPositionMs != null) {
             startOverSessionPositionMs = progress.positionMs
         }
+        if (!progressGuard.accept(progress)) return
+        if (savedStateHandle.get<Boolean>(NavArg.START_OVER) == true) savedStateHandle[NavArg.START_OVER] = false
         // Use cleanupScope so it still completes if invoked during teardown.
         cleanupScope.launch {
             runCatching { libraryRepository.saveProgress(item, progress) }
@@ -2832,10 +3072,11 @@ class PlayerViewModel @Inject constructor(
     }
 
     /**
-     * Persist an episode hop in causal order. The target gets a zero-position row one millisecond
-     * newer than the outgoing row, making "episode 2 started" authoritative even if playback stops
-     * before the normal 10-second progress ticker. Natural end-of-file also stores an explicit 100%
-     * sentinel because Media3/VLC can report a final position just shy of duration.
+     * Persist an episode hop in causal order. The target's row is stamped one millisecond after the
+     * outgoing one, making "episode 2 started" authoritative even if playback stops before the normal
+     * 10-second progress ticker; a position it already has is kept (see [EpisodeHop.targetRow]).
+     * Natural end-of-file also stores an explicit 100% sentinel because Media3/VLC can report a final
+     * position just shy of duration.
      */
     private suspend fun persistEpisodeTransition(
         item: MediaItem,
@@ -2848,7 +3089,12 @@ class PlayerViewModel @Inject constructor(
         outgoingInfoHash: String?,
         targetInfoHash: String?,
     ) {
-        val transitionAt = System.currentTimeMillis()
+        // Newer than the stored row even if another device with a faster clock wrote it: a save that
+        // looks slightly late is dropped, and "finished" must never be.
+        val outgoingStoredAt = runCatching {
+            libraryRepository.getProgress(mediaId, mediaType, fromSeason, fromEpisode)?.updatedAt
+        }.getOrNull() ?: 0L
+        val transitionAt = maxOf(progressGuard.stamp(), outgoingStoredAt + 1L)
         val outgoing = if (outgoingCompleted && fromSeason != null && fromEpisode != null) {
             PlaybackProgress(
                 mediaId = mediaId,
@@ -2867,17 +3113,26 @@ class PlayerViewModel @Inject constructor(
             runCatching { libraryRepository.saveProgress(item, outgoing) }
         }
 
-        val started = PlaybackProgress(
-            mediaId = mediaId,
-            mediaType = mediaType,
-            season = toSeason,
-            episode = toEpisode,
-            positionMs = 0L,
-            durationMs = 0L,
-            updatedAt = transitionAt + 1L,
-            infoHash = targetInfoHash,
+        val stored = runCatching { libraryRepository.getProgress(mediaId, mediaType, toSeason, toEpisode) }
+        // Skipped past already (Next pressed again): it was never started, and the guard isn't its any more.
+        if (currentSeason != toSeason || currentEpisode != toEpisode) return
+        val prior = stored.getOrNull()
+        // If the stored row couldn't be read, don't risk overwriting it.
+        val row = if (stored.isFailure) null else EpisodeHop.targetRow(
+            prior = prior,
+            started = PlaybackProgress(
+                mediaId = mediaId,
+                mediaType = mediaType,
+                season = toSeason,
+                episode = toEpisode,
+                positionMs = 0L,
+                durationMs = 0L,
+                updatedAt = transitionAt + 1L,
+                infoHash = targetInfoHash,
+            ),
         )
-        runCatching { libraryRepository.saveProgress(item, started) }
+        progressGuard.begin(row ?: prior)
+        if (row != null) runCatching { libraryRepository.saveProgress(item, row) }
     }
 
     private suspend fun stopActiveStream(removeFiles: Boolean) {
@@ -2917,6 +3172,7 @@ class PlayerViewModel @Inject constructor(
         // starts. The warm is bounded in TIME (one budget covering metadata + head) and in BANDWIDTH
         // (a per-torrent rate cap in the streamer), so it cannot take the pipe from the episode on
         // screen; see TorrentStreamerImpl.prefetch.
+        if (details == null) return                  // offline: nothing to resolve with yet
         if (_isCasting.value) return                 // remote playback: a phone-side head buffer is useless
         if (!isOnUnmeteredNetwork()) return
         val s = currentSeason ?: return
@@ -2941,6 +3197,10 @@ class PlayerViewModel @Inject constructor(
     private suspend fun warmEpisode(fromSeason: Int, fromEpisode: Int, durationMs: Long) {
         val d = details ?: return
         val (nextSeason, nextEpisode) = nextEpisodeCoords(d, fromSeason, fromEpisode) ?: return
+        if (offlineSourceFor(nextSeason, nextEpisode) != null) {
+            warmPhase = WarmPhase.READY   // already downloaded
+            return
+        }
         val upNextPct = endThresholds.value.first
         warmPhase = WarmPhase.WARMING
         diagnostics.breadcrumb(
@@ -3077,35 +3337,79 @@ class PlayerViewModel @Inject constructor(
 
     // --- In-player episode navigation (TV only) -----------------------------
 
+    private fun hasNetwork(): Boolean =
+        appContext.getSystemService(ConnectivityManager::class.java)?.activeNetwork != null
+
+    /** This show's finished downloads, in no particular order. */
+    private suspend fun downloadedEpisodes(): List<Download> =
+        downloadManager.downloads.first().filter {
+            it.mediaId == mediaId && it.mediaType == mediaType && it.isComplete
+        }
+
+    private suspend fun downloadedCoords(): List<Pair<Int, Int>> = downloadedEpisodes().mapNotNull {
+        val s = it.season
+        val e = it.episode
+        if (s != null && e != null) s to e else null
+    }
+
+    /** Next episode to play. Without a network only what is downloaded counts. */
+    private suspend fun nextCoords(s: Int, e: Int): Pair<Int, Int>? {
+        val d = details
+        if (d != null && hasNetwork()) nextEpisodeCoords(d, s, e)?.let { return it }
+        return EpisodeHop.nextDownloaded(downloadedCoords(), s, e)
+    }
+
+    private suspend fun previousCoords(s: Int, e: Int): Pair<Int, Int>? {
+        val d = details
+        if (d != null && hasNetwork()) previousEpisodeCoords(d, s, e)?.let { return it }
+        return EpisodeHop.previousDownloaded(downloadedCoords(), s, e)
+    }
+
+    private fun Download.toEpisode(): Episode = Episode(
+        seasonNumber = season ?: 0,
+        episodeNumber = episode ?: 0,
+        // "S1 · E3 · Name"
+        name = subtitle.split(" · ", limit = 3).getOrNull(2) ?: "Episode ${episode ?: 0}",
+        overview = "",
+        stillUrl = null,
+        airDate = null,
+        runtimeMinutes = null,
+    )
+
     /** Load the current season's episode list and refresh next/previous availability. */
     private suspend fun loadEpisodeList() {
         val s = currentSeason ?: return   // movies have no episode list
-        when (val r = catalogRepository.getEpisodes(mediaId, s)) {
-            is DataResult.Success -> _episodes.value = r.data
-            is DataResult.Error -> _episodes.value = emptyList()
+        val list = when (val r = catalogRepository.getEpisodes(mediaId, s)) {
+            is DataResult.Success -> r.data
+            is DataResult.Error -> downloadedEpisodes().filter { it.season == s }
+                .map { it.toEpisode() }.sortedBy { it.episodeNumber }
         }
+        if (currentSeason != s) return   // hopped to another season meanwhile
+        _episodes.value = list
         refreshNavAvailability()
     }
 
     private suspend fun refreshNavAvailability() {
-        val d = details
         val s = currentSeason
         val e = currentEpisode
-        if (d == null || s == null || e == null) {
+        if (s == null || e == null) {
             _hasNext.value = false
             _hasPrevious.value = false
             _upNextEpisode.value = null
             return
         }
-        val nextCoords = nextEpisodeCoords(d, s, e)
-        _hasNext.value = nextCoords != null
-        _hasPrevious.value = previousEpisodeCoords(d, s, e) != null
+        val next = nextCoords(s, e)
+        val previous = previousCoords(s, e)
         // Resolve the next episode's title/still for the "Up next" card (getEpisodes is cached).
-        _upNextEpisode.value = nextCoords?.let { (ns, ne) -> fetchEpisodeMeta(ns, ne) }
+        val upNext = next?.let { (ns, ne) -> fetchEpisodeMeta(ns, ne) }
+        if (currentSeason != s || currentEpisode != e) return   // a newer hop refreshes for itself
+        _hasNext.value = next != null
+        _hasPrevious.value = previous != null
+        _upNextEpisode.value = upNext
         // End of the AVAILABLE series (last aired episode, no next) → fetch "similar shows" so the
         // player can offer an end-of-series suggestion bar (mirrors the end-of-movie bar). Loaded once,
         // lazily, only here — never during a normal mid-series binge.
-        if (nextCoords == null && _similarMovies.value.isEmpty()) {
+        if (next == null && details != null && _similarMovies.value.isEmpty()) {
             viewModelScope.launch { loadSimilarMovies() }
         }
     }
@@ -3113,7 +3417,8 @@ class PlayerViewModel @Inject constructor(
     private suspend fun fetchEpisodeMeta(season: Int, episode: Int): Episode? =
         when (val r = catalogRepository.getEpisodes(mediaId, season)) {
             is DataResult.Success -> r.data.firstOrNull { it.episodeNumber == episode }
-            is DataResult.Error -> null
+            is DataResult.Error ->
+                downloadedEpisodes().firstOrNull { it.season == season && it.episode == episode }?.toEpisode()
         }
 
     /**
@@ -3121,77 +3426,134 @@ class PlayerViewModel @Inject constructor(
      * active stream, re-resolve sources for the target episode and start it — mirroring [load]'s
      * resolve+start path (reset resume seek, reload subtitles, rebuild ExoPlayer via [startSource]).
      */
-    fun playEpisode(season: Int, episode: Int) =
+    fun playEpisode(season: Int, episode: Int) {
+        navLookupJob?.cancel()
         playEpisode(season, episode, outgoingCompleted = false)
+    }
 
     private fun playEpisode(season: Int, episode: Int, outgoingCompleted: Boolean) {
         if (mediaType != MediaType.TV) return
-        val d = details ?: return
+        val item = progressItem ?: return
         if (season == currentSeason && episode == currentEpisode) return
 
-        viewModelScope.launch {
-            val fromSeason = currentSeason
-            val fromEpisode = currentEpisode
-            val outgoingInfoHash = activeInfoHash
-            // The warm we can actually redeem for THIS target: keyed to (season, episode) because
-            // playEpisode is also the episode-list and previous-episode path. A season pack carries the
-            // same btih for every episode, so an unkeyed hash lookup used to "match" a warm computed for
-            // a different episode and start a release picked for it.
-            val warm = warmed?.takeIf { it.season == season && it.episode == episode }
-            // Only a real torrent hash may land in the progress row. A direct source's hash is a SHA-1 of
-            // a per-request RD URL, and storing it poisons the row's resume hash forever.
-            val targetInfoHash = warm?.source?.takeUnless { it.isDirect }?.infoHash
-            // Snapshot BEFORE suppressing saves; persist it synchronously with the target row below.
-            // This replaces the old fire-and-forget save that could land after episode 2 had started.
-            val outgoingSnapshot = if (outgoingCompleted) null else progressSnapshot()?.second
-            // Suppress saves + stop the ticker for the duration of the hop so the outgoing position
-            // can't be written under the incoming key; cleared once ensurePlayer binds the new media.
-            switchingEpisode = true
-            progressTickJob?.cancel()
-            persistEpisodeTransition(
-                item = d.item,
-                fromSeason = fromSeason,
-                fromEpisode = fromEpisode,
-                toSeason = season,
-                toEpisode = episode,
-                outgoingCompleted = outgoingCompleted,
-                outgoingSnapshot = outgoingSnapshot,
-                outgoingInfoHash = outgoingInfoHash,
-                targetInfoHash = targetInfoHash,
-            )
-            bufferWatchdogJob?.cancel()
-            // A pending mid-stream downshift belongs to the OUTGOING episode. Left armed, it can fire
-            // during the resolve below and start a smaller source of the OLD episode under the new title.
-            rebufferWatchdogJob?.cancel()
-            _rebuffering.value = null
+        // Everything up to the launch happens in one go on the main thread, so a second hop can never
+        // see a half-finished first one.
+        episodeJob?.cancel()
+        hopGeneration++
+        transitionInFlight = false
+        val fromSeason = currentSeason
+        val fromEpisode = currentEpisode
+        val outgoingInfoHash = progressInfoHash()
+        // The warm we can actually redeem for THIS target: keyed to (season, episode) because
+        // playEpisode is also the episode-list and previous-episode path. A season pack carries the
+        // same btih for every episode, so an unkeyed hash lookup used to "match" a warm computed for
+        // a different episode and start a release picked for it.
+        val warm = warmed?.takeIf { it.season == season && it.episode == episode }
+        // Only a real torrent hash may land in the progress row. A direct source's hash is a SHA-1 of
+        // a per-request RD URL, and storing it poisons the row's resume hash forever.
+        val targetInfoHash = warm?.source?.takeUnless { it.isDirect }?.infoHash
+        // Snapshot BEFORE suppressing saves; persisted in order with the target row below.
+        val outgoingSnapshot = if (outgoingCompleted) null else {
+            progressSnapshot()?.second?.takeIf { progressGuard.accept(it) }
+        }
+        // Suppress saves + stop the ticker for the duration of the hop so the outgoing position
+        // can't be written under the incoming key; cleared once ensurePlayer binds the new media, and
+        // deliberately left on if the hop fails, because then nothing valid is loaded.
+        switchingEpisode = true
+        progressTickJob?.cancel()
+        streamJob?.cancel()
+        directValidationJob?.cancel()
+        subtitleJob?.cancel()
+        resumeSeekJob?.cancel()
+        resumeSeekPending = false
+        bufferWatchdogJob?.cancel()
+        firstFrameWatchdogJob?.cancel()
+        // A pending mid-stream downshift belongs to the OUTGOING episode. Left armed, it can fire
+        // during the resolve below and start a smaller source of the OLD episode under the new title.
+        rebufferWatchdogJob?.cancel()
+        _rebuffering.value = null
+        _suggestSmaller.value = false
+        quiesceLocalPlayer()
+        // The warm is consumed: clear the pin and re-arm the trigger for the episode we're entering.
+        // The warmed BYTES are not discarded — the streamer keeps its eviction protection and the
+        // torrent stays paused-in-session, so start() re-attaches and finishes it via StartGate.
+        prefetchJob?.cancel()
+        warmed = null
+        warmAttemptedFor = null
+        warmRetryAtMs = 0L
+        warmPhase = WarmPhase.IDLE
+
+        currentSeason = season
+        currentEpisode = episode
+        _currentSeasonNumber.value = season
+        _currentEpisodeNumber.value = episode
+        // A process restored later must reopen THIS episode, where it was left.
+        savedStateHandle[NavArg.SEASON] = season
+        savedStateHandle[NavArg.EPISODE] = episode
+        savedStateHandle[NavArg.START_OVER] = false
+        hasSeekedToResume = false
+        startOverSessionPositionMs = null
+        sourcePickedByUser = false
+        foreignAudioAdvances = 0
+        progressGuard.reset()
+        // The old episode's streams and subtitles must not be offered, or attached, under the new title.
+        _sources.value = emptyList()
+        subtitleConfigs = emptyList()
+        _subtitles.value = emptyList()
+        _currentSubtitle.value = null
+        _upNextEpisode.value = null
+
+        _title.value = "${item.title} · S${season}E${episode}"
+        _uiState.value = PlayerUiState.Buffering(0, 0, 0, "Loading…")
+
+        // UNDISPATCHED: the save below has to begin even if another hop cancels this one straight away.
+        episodeJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            withContext(NonCancellable) {
+                persistEpisodeTransition(
+                    item = item,
+                    fromSeason = fromSeason,
+                    fromEpisode = fromEpisode,
+                    toSeason = season,
+                    toEpisode = episode,
+                    outgoingCompleted = outgoingCompleted,
+                    outgoingSnapshot = outgoingSnapshot,
+                    outgoingInfoHash = outgoingInfoHash,
+                    targetInfoHash = targetInfoHash,
+                )
+            }
+            ensureActive()
             stopActiveStream(removeFiles = false)
-            // The warm is consumed: clear the pin and re-arm the trigger for the episode we're entering.
-            // The warmed BYTES are not discarded — the streamer keeps its eviction protection and the
-            // torrent stays paused-in-session, so start() re-attaches and finishes it via StartGate.
-            prefetchJob?.cancel()
-            warmed = null
-            warmAttemptedFor = null
-            warmRetryAtMs = 0L
-            warmPhase = WarmPhase.IDLE
-
-            currentSeason = season
-            currentEpisode = episode
-            _currentSeasonNumber.value = season
-            _currentEpisodeNumber.value = episode
-            hasSeekedToResume = false
-
-            _title.value = buildTitle(d)
-            _uiState.value = PlayerUiState.Buffering(0, 0, 0, "Loading…")
+            ensureActive()
 
             // Refresh the season's episode list if we crossed a season boundary, and nav availability.
-            if (season != (_episodes.value.firstOrNull()?.seasonNumber)) {
-                loadEpisodeList()
-            } else {
-                refreshNavAvailability()
+            viewModelScope.launch {
+                if (season != _episodes.value.firstOrNull()?.seasonNumber) loadEpisodeList()
+                else refreshNavAvailability()
             }
 
+            val offline = offlineSourceFor(season, episode)
+            ensureActive()
+            if (offline != null) {
+                startOffline(offline)
+                details?.let { fetchSubtitles(it) }
+                return@launch
+            }
+
+            // Null when the session began from a download without a network.
+            val d = details ?: when (val r = catalogRepository.getDetails(mediaId, mediaType)) {
+                is DataResult.Success -> r.data
+                is DataResult.Error -> {
+                    ensureActive()
+                    _uiState.value = PlayerUiState.Error(r.message)
+                    return@launch
+                }
+            }
+            ensureActive()
+            details = d
+            progressItem = d.item
+
             // Reload subtitles for the new episode.
-            viewModelScope.launch { loadSubtitles(d) }
+            fetchSubtitles(d)
 
             // FAST PATH — the whole point of precaching. When the pin is for THIS episode and its head
             // (plus index, where the container needs one) is already on disk, start it NOW. Redeeming
@@ -3226,16 +3588,16 @@ class PlayerViewModel @Inject constructor(
             }
 
             _uiState.value = PlayerUiState.Buffering(0, 0, 0, "Finding sources…")
-            val list = when (val r = sourceRepository.resolve(d, currentSeason, currentEpisode)) {
-                is DataResult.Success -> r.data
+            val result = sourceRepository.resolve(d, season, episode)
+            ensureActive()
+            val list = when (result) {
+                is DataResult.Success -> result.data
                 is DataResult.Error -> {
-                    switchingEpisode = false   // hop aborted — don't leave saves suppressed
-                    _uiState.value = PlayerUiState.Error(r.message)
+                    _uiState.value = PlayerUiState.Error(result.message)
                     return@launch
                 }
             }
             if (list.isEmpty()) {
-                switchingEpisode = false       // hop aborted — don't leave saves suppressed
                 _uiState.value = PlayerUiState.Error("No streamable sources found.")
                 return@launch
             }
@@ -3278,44 +3640,48 @@ class PlayerViewModel @Inject constructor(
             if (redeemed != null && list.none { it.infoHash.equals(redeemed.infoHash, ignoreCase = true) }) {
                 _sources.value = listOf(redeemed) + _sources.value
             }
-            val best = redeemed ?: pickResumeOrPreferred(list, currentSeason, currentEpisode)
+            val best = redeemed ?: pickResumeOrPreferred(list, season, episode)
+            ensureActive()
             startSource(best)
         }
     }
 
     /** Advance to the next episode (same-season next, else episode 1 of the next real season). */
     fun nextEpisode() {
-        val d = details ?: return
         val s = currentSeason ?: return
         val e = currentEpisode ?: return
-        viewModelScope.launch {
-            val (ns, ne) = nextEpisodeCoords(d, s, e) ?: return@launch
-            playEpisode(ns, ne)
+        navLookupJob?.cancel()
+        navLookupJob = viewModelScope.launch {
+            val (ns, ne) = nextCoords(s, e) ?: return@launch
+            ensureActive()
+            playEpisode(ns, ne, outgoingCompleted = false)
         }
     }
 
     /** Natural end-of-file: unlike the manual Next button, the outgoing episode is definitively done. */
     private fun autoAdvanceNextEpisode() {
-        val d = details ?: return
         val s = currentSeason ?: return
         val e = currentEpisode ?: return
-        viewModelScope.launch {
-            val (ns, ne) = nextEpisodeCoords(d, s, e) ?: run {
+        navLookupJob?.cancel()
+        navLookupJob = viewModelScope.launch {
+            val (ns, ne) = nextCoords(s, e) ?: run {
                 saveProgressNow()
                 return@launch
             }
+            ensureActive()
             playEpisode(ns, ne, outgoingCompleted = true)
         }
     }
 
     /** Go to the previous episode (same-season -1, else last episode of the previous real season). */
     fun previousEpisode() {
-        val d = details ?: return
         val s = currentSeason ?: return
         val e = currentEpisode ?: return
-        viewModelScope.launch {
-            val (ps, pe) = previousEpisodeCoords(d, s, e) ?: return@launch
-            playEpisode(ps, pe)
+        navLookupJob?.cancel()
+        navLookupJob = viewModelScope.launch {
+            val (ps, pe) = previousCoords(s, e) ?: return@launch
+            ensureActive()
+            playEpisode(ps, pe, outgoingCompleted = false)
         }
     }
 

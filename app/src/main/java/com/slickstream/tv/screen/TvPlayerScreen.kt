@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,8 +81,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -165,6 +168,8 @@ fun TvPlayerScreen(
     var audioPanelOpen by remember { mutableStateOf(false) }
     var episodesPanelOpen by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(true) }
+    // The user's intent: unlike isPlaying it stays true through a rebuffer and at the very end.
+    var playWanted by remember { mutableStateOf(true) }
     // The live PlayerView, so the resume-time video-surface repair can reach its SurfaceView.
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     var scrubbing by remember { mutableStateOf(false) }
@@ -192,10 +197,17 @@ fun TvPlayerScreen(
         val p = player
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) { isPlaying = playing }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { playWanted = playWhenReady }
         }
         p?.addListener(listener)
-        p?.let { isPlaying = it.isPlaying }
+        p?.let { isPlaying = it.isPlaying; playWanted = it.playWhenReady }
         onDispose { p?.removeListener(listener) }
+    }
+
+    // Pause when off screen (Home, screensaver, TV asleep).
+    LifecycleStartEffect(viewModel) {
+        viewModel.onForegrounded()
+        onStopOrDispose { viewModel.onBackgrounded() }
     }
 
     // Keep the TV awake while actively playing or loading (the screensaver was kicking in mid-playback
@@ -234,8 +246,9 @@ fun TvPlayerScreen(
     // Autoplay countdown: ARMS only in the final stretch (so a movie isn't cut off at 93%), and ticks
     // only until the user browses the row — then it waits for an explicit OK. At expiry a movie plays
     // the focused similar film; the end of a series simply returns to the UI ("nothing picked").
-    LaunchedEffect(showSimilarBar, movieBarTouched, endingSoon) {
-        if (!showSimilarBar || movieBarTouched || !endingSoon) return@LaunchedEffect
+    // A paused film never counts down.
+    LaunchedEffect(showSimilarBar, movieBarTouched, endingSoon, playWanted) {
+        if (!showSimilarBar || movieBarTouched || !endingSoon || !playWanted) return@LaunchedEffect
         movieAutoplaySecs = MOVIE_AUTOPLAY_SECS
         while (movieAutoplaySecs > 0) {
             kotlinx.coroutines.delay(1000)
@@ -617,7 +630,7 @@ fun TvPlayerScreen(
         ) {
             TvSimilarMoviesBar(
                 movies = similarMovies,
-                autoplaySecs = if (movieBarTouched || !endingSoon) null else movieAutoplaySecs,
+                autoplaySecs = if (movieBarTouched || !endingSoon || !playWanted) null else movieAutoplaySecs,
                 isSeriesEnd = seriesEnd,
                 firstFocus = movieBarFocus,
                 onFocusIndex = { idx ->
@@ -1267,6 +1280,10 @@ private fun ScrubBar(
     var bufferedMs by remember { mutableStateOf(0L) }
     var durationMs by remember { mutableStateOf(0L) }
 
+    // The bar can vanish mid-scrub (reconnect, failover) without a commit, which would leave the
+    // screen thinking a scrub is still on and never auto-hide the controls again.
+    DisposableEffect(Unit) { onDispose { onScrubbingChange(false) } }
+
     // Live position poll while NOT scrubbing.
     LaunchedEffect(player) {
         while (true) {
@@ -1326,8 +1343,13 @@ private fun ScrubBar(
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (scrubbing) {
-            @Suppress("UNUSED_EXPRESSION") thumbnailVersion
-            TvFilmstrip(centerMs = scrubTargetMs, durationMs = durationMs, thumbnailAt = thumbnailAt, speedLevel = speedLevel)
+            TvFilmstrip(
+                centerMs = scrubTargetMs,
+                durationMs = durationMs,
+                thumbnailAt = thumbnailAt,
+                thumbnailVersion = thumbnailVersion,
+                speedLevel = speedLevel,
+            )
             Row(
                 modifier = Modifier.align(Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1428,6 +1450,7 @@ private const val TV_FILM_VISIBLE = 6
 private const val TV_FILM_SPAN = 4
 private const val TV_FILMSTRIP_STEP_MS = 60_000L
 private const val TV_FILM_SIDE_SCALE = 0.82f
+private const val FILM_ANCHOR_MS = 250L    // how often to remind the extractor where the scrub is
 private val TV_FILM_STRIP_H = 168.dp
 
 /**
@@ -1440,6 +1463,7 @@ private fun TvFilmstrip(
     centerMs: Long,
     durationMs: Long,
     thumbnailAt: (Long) -> android.graphics.Bitmap?,
+    thumbnailVersion: Int,
     speedLevel: Int = -1,
 ) {
     val dur = durationMs.takeIf { it > 0 } ?: 0L
@@ -1447,7 +1471,8 @@ private fun TvFilmstrip(
     // 1-minute grid a fast scrub showed six near-identical (or the same nearest) frames and outran
     // everything decoded; wider spacing previews where you'll be in the next few seconds.
     val step = TV_FILMSTRIP_STEP_MS * (1L shl (speedLevel - 5).coerceIn(0, 3))
-    val animatedCenter by animateFloatAsState(
+    // Kept as a State: only centerK is read in composition, the glide itself in the layer phase.
+    val animatedCenter = animateFloatAsState(
         targetValue = centerMs.toFloat(),
         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
         label = "filmstrip-slide",
@@ -1459,28 +1484,40 @@ private fun TvFilmstrip(
         val pitchPx = with(LocalDensity.current) { maxWidth.toPx() } / TV_FILM_VISIBLE
         val frameW = with(LocalDensity.current) { (pitchPx * 0.94f).toDp() }
         val frameH = frameW * 9f / 16f
-        val centerK = Math.round(animatedCenter / step).toInt()
-        // Draw far → near so the swollen centre frame lands on top of its shrunk neighbours.
-        for (k in (centerK - TV_FILM_SPAN..centerK + TV_FILM_SPAN)
-                .sortedByDescending { kotlin.math.abs(it.toLong() * step - animatedCenter.toLong()) }) {
+        val centerK by remember(step) { derivedStateOf { Math.round(animatedCenter.value / step) } }
+        // thumbnailAt also tells the extractor where the user is looking, and the slots below only ask
+        // when they are new, so keep pointing it at the centre.
+        LaunchedEffect(centerK, step) {
+            while (true) {
+                thumbnailAt((centerK.toLong() * step).coerceAtLeast(0L))
+                kotlinx.coroutines.delay(FILM_ANCHOR_MS)
+            }
+        }
+        for (k in centerK - TV_FILM_SPAN..centerK + TV_FILM_SPAN) {
             val posMs = k.toLong() * step
             if (dur > 0L && posMs !in 0L..dur) continue
-            val distSteps = (posMs - animatedCenter) / step
-            val near = (1f - kotlin.math.abs(distSteps)).coerceIn(0f, 1f)
-            val scale = TV_FILM_SIDE_SCALE + (1f - TV_FILM_SIDE_SCALE) * near
-            val edgeFade = (1f - kotlin.math.abs(distSteps) / (TV_FILM_SPAN + 1)).coerceIn(0.35f, 1f)
-            TvFilmstripFrame(
-                thumbnail = thumbnailAt(posMs.coerceAtLeast(0L)),
-                center = kotlin.math.abs(distSteps) < 0.5f,
-                width = frameW,
-                height = frameH,
-                modifier = Modifier.graphicsLayer {
-                    translationX = distSteps * pitchPx
-                    scaleX = scale
-                    scaleY = scale
-                    alpha = edgeFade
-                },
-            )
+            androidx.compose.runtime.key(posMs) {
+                val thumbnail = remember(posMs, thumbnailVersion) { thumbnailAt(posMs.coerceAtLeast(0L)) }
+                TvFilmstripFrame(
+                    thumbnail = thumbnail,
+                    center = k == centerK,
+                    width = frameW,
+                    height = frameH,
+                    modifier = Modifier
+                        // The swollen centre frame sits on top of its shrunk neighbours.
+                        .zIndex(-kotlin.math.abs(k - centerK).toFloat())
+                        .graphicsLayer {
+                            val distSteps = (posMs - animatedCenter.value) / step
+                            val dist = kotlin.math.abs(distSteps)
+                            val near = (1f - dist).coerceIn(0f, 1f)
+                            val scale = TV_FILM_SIDE_SCALE + (1f - TV_FILM_SIDE_SCALE) * near
+                            translationX = distSteps * pitchPx
+                            scaleX = scale
+                            scaleY = scale
+                            alpha = (1f - dist / (TV_FILM_SPAN + 1)).coerceIn(0.35f, 1f)
+                        },
+                )
+            }
         }
     }
 }
@@ -1505,7 +1542,7 @@ private fun TvFilmstripFrame(
     ) {
         if (thumbnail != null) {
             Image(
-                bitmap = thumbnail.asImageBitmap(),
+                bitmap = remember(thumbnail) { thumbnail.asImageBitmap() },
                 contentDescription = null,
                 contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                 modifier = Modifier.fillMaxSize().clip(shape),

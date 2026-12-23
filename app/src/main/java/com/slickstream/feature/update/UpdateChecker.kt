@@ -49,7 +49,11 @@ class UpdateChecker @Inject constructor(
                 if (!resp.isSuccessful) return@withContext null
                 val body = resp.body?.string() ?: return@withContext null
                 val manifest = json.decodeFromString(UpdateManifest.serializer(), body)
-                if (manifest.versionCode <= BuildConfig.VERSION_CODE) return@withContext null
+                if (manifest.versionCode <= BuildConfig.VERSION_CODE) {
+                    // Up to date, so the last update is installed: free its APK (over 100 MB).
+                    apkFile().delete()
+                    return@withContext null
+                }
                 lastManifest = manifest
                 if (!ignoreDismiss && !manifest.mandatory && dismissedCode >= manifest.versionCode) {
                     return@withContext null
@@ -73,13 +77,14 @@ class UpdateChecker @Inject constructor(
         dismissedCode = -1
     }
 
+    private fun apkFile() = File(context.externalCacheDir ?: context.cacheDir, "slickstream-update.apk")
+
     /** Streams the APK to external cache with whole-percent progress callbacks. Returns the file. */
     suspend fun download(
         manifest: UpdateManifest,
         onProgress: (Int) -> Unit,
     ): File = withContext(Dispatchers.IO) {
-        val dir = context.externalCacheDir ?: context.cacheDir
-        val out = File(dir, "slickstream-update.apk")
+        val out = apkFile()
         if (out.exists()) out.delete()
         val req = Request.Builder().url(manifest.apkUrl).build()
         client.newCall(req).execute().use { resp ->

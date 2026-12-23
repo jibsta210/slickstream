@@ -80,4 +80,11 @@ class ReadaheadScheduleTest {
         // windowFirst == armedLast + 1: the ladder is contiguous, so only the new tail needs arming.
         assertEquals(125..149, ReadaheadSchedule.armRange(100, 124, 125, 149))
     }
+
+    @Test
+    fun `an abandoned read only gives up pieces nobody else wants`() {
+        assertEquals(listOf(10, 13), ReadaheadSchedule.abandonedPieces(10..13, listOf(11..12, 40..50)))
+        assertEquals(listOf(10, 11), ReadaheadSchedule.abandonedPieces(10..11, listOf(-1..-1)))
+        assertEquals(emptyList<Int>(), ReadaheadSchedule.abandonedPieces(10..11, listOf(0..20)))
+    }
 }

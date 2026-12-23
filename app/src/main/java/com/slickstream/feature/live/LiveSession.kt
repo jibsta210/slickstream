@@ -90,6 +90,7 @@ class LiveSession(
     private var audible = false
     private var videoEnabled = true
     private var videoCap: LiveMultiView.VideoCap? = null
+    private val background = BackgroundGate()
 
     fun start() {
         if (feeds.isEmpty()) {
@@ -122,6 +123,25 @@ class LiveSession(
         if (videoCap == cap) return
         videoCap = cap
         _player.value?.let { applyTrackParams(it) }
+    }
+
+    override fun setBackgrounded(value: Boolean) {
+        if (!background.set(value)) return
+        if (value) {
+            if (recoveryJob?.isActive == true) {
+                recoveryJob?.cancel()
+                background.deferRestart()
+            }
+            _player.value?.playWhenReady = false
+        } else if (background.consumeRestart()) {
+            retry()
+        } else {
+            _player.value?.let { p ->
+                // The paused position is stale, and may have left the live window entirely.
+                runCatching { p.seekToDefaultPosition(); p.playWhenReady = true }
+                monitor.onRecoveryIssued(android.os.SystemClock.elapsedRealtime(), SEEK_SETTLE_MS)
+            }
+        }
     }
 
     fun switchTo(index: Int) = switchTo(index, auto = false)
@@ -165,7 +185,7 @@ class LiveSession(
                     resolver.resolve(
                         embedUrl = feed.url,
                         pageReferer = feed.pageReferer ?: PpvSchedule.PAGE_REFERER,
-                        userAgent = feed.headers["User-Agent"] ?: DEFAULT_UA,
+                        userAgent = feed.headers["User-Agent"] ?: BROWSER_USER_AGENT,
                     )
                 } else {
                     feed.url
@@ -185,7 +205,7 @@ class LiveSession(
         val http = DefaultHttpDataSource.Factory()
             .setDefaultRequestProperties(headers)
             .setAllowCrossProtocolRedirects(true)
-            .setUserAgent(headers["User-Agent"] ?: DEFAULT_UA)
+            .setUserAgent(headers["User-Agent"] ?: BROWSER_USER_AGENT)
             .setConnectTimeoutMs(LIVE_HTTP_TIMEOUT_MS)
             .setReadTimeoutMs(LIVE_HTTP_TIMEOUT_MS)
 
@@ -209,7 +229,7 @@ class LiveSession(
                 volume = if (audible) 1f else 0f
                 addListener(playerListener())
                 prepare()
-                playWhenReady = true
+                playWhenReady = !background.inBackground
             }
         applyTrackParams(exo)
         resolvedUrl = url
@@ -316,6 +336,7 @@ class LiveSession(
     }
 
     private fun recover(kind: LiveFailureKind, bufferAdvancing: Boolean) {
+        if (background.deferRestart()) return
         if (recoveryJob?.isActive == true) return
         val gen = generation
         val idx = _currentIndex.value
@@ -391,7 +412,7 @@ class LiveSession(
             else resolver.resolve(
                 embedUrl = feed.url,
                 pageReferer = feed.pageReferer ?: PpvSchedule.PAGE_REFERER,
-                userAgent = feed.headers["User-Agent"] ?: DEFAULT_UA,
+                userAgent = feed.headers["User-Agent"] ?: BROWSER_USER_AGENT,
                 timeoutMs = RE_RESOLVE_TIMEOUT_MS,
             )
         } else {
@@ -415,6 +436,7 @@ class LiveSession(
     }
 
     private fun leaveDeadFeed(why: String) {
+        if (background.deferRestart()) return
         val idx = _currentIndex.value
         markFeedFailed(idx)
         val target = if (autoSwitchesSinceHealthy < LiveRecoveryPlan.maxAutoSwitches(feeds.size)) {
@@ -477,8 +499,6 @@ class LiveSession(
     }
 
     private companion object {
-        const val DEFAULT_UA =
-            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Mobile Safari/537.36"
         const val LIVE_HTTP_TIMEOUT_MS = 4_000
         const val RE_RESOLVE_TIMEOUT_MS = 12_000L
         const val SEEK_SETTLE_MS = 4_000L

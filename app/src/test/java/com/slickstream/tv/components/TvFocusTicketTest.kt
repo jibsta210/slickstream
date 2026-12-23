@@ -118,4 +118,23 @@ class TvFocusTicketTest {
         assertSame(t.anchor, t.anchor)
         assertFalse(t.anchor.landed)
     }
+
+    @Test
+    fun `a target that is not a title round trips by its own key`() {
+        val (out, slot) = ticket("")
+        out.record("@episodes", "2-7")
+        val (back, _) = ticket(slot())
+
+        assertEquals("2-7", back.pendingItemFor("@episodes"))
+        assertEquals("", back.pendingItemFor("More Like This"))
+    }
+
+    @Test
+    fun `an anchor used twice forgets its first landing`() {
+        val anchor = TvFocusAnchor()
+        anchor.markLanded()
+        assertTrue(anchor.landed)
+        anchor.reset()
+        assertFalse(anchor.landed)
+    }
 }

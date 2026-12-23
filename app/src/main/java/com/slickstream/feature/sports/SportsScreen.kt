@@ -35,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.slickstream.ui.components.ErrorRetry
@@ -56,6 +57,11 @@ fun SportsScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val sheet by viewModel.sheet.collectAsStateWithLifecycle()
+
+    LifecycleResumeEffect(viewModel) {
+        viewModel.refreshIfStale()
+        onPauseOrDispose { }
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
         Text(
@@ -85,6 +91,7 @@ fun SportsScreen(
                     loading = state.loadingEvents,
                     error = state.error,
                     onClick = viewModel::openStreams,
+                    onRetry = { state.selectedId?.let(viewModel::select) },
                 )
             }
         }
@@ -146,10 +153,13 @@ private fun EventList(
     loading: Boolean,
     error: String?,
     onClick: (SportEvent) -> Unit,
+    onRetry: () -> Unit,
 ) {
     when {
         loading && events.isEmpty() -> LoadingState(Modifier.fillMaxSize())
-        events.isEmpty() -> CenteredMessage(error ?: "No events scheduled here right now.")
+        events.isEmpty() && error != null ->
+            ErrorRetry(message = error, onRetry = onRetry, modifier = Modifier.fillMaxSize())
+        events.isEmpty() -> CenteredMessage("No events scheduled here right now.")
         else -> LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),

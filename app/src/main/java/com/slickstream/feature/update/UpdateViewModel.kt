@@ -24,6 +24,9 @@ class UpdateViewModel @Inject constructor(
 
     private var downloadedApk: File? = null
 
+    /** Sent to Settings for "install unknown apps", so the next resume continues the install. */
+    private var awaitingInstallPermission = false
+
     /** The foreground check in flight, so ON_RESUME bursts (and Settings) never stack requests. */
     private var checkJob: kotlinx.coroutines.Job? = null
 
@@ -113,11 +116,21 @@ class UpdateViewModel @Inject constructor(
     /** Launch the installer, routing to permission settings first if needed. */
     fun launchInstall() {
         val apk = downloadedApk ?: return
-        if (installer.canInstall()) installer.install(apk) else installer.requestPermission()
+        if (installer.canInstall()) {
+            installer.install(apk)
+        } else {
+            awaitingInstallPermission = true
+            installer.requestPermission()
+        }
     }
 
-    /** Call from onResume to retry install after the user grants unknown-sources. */
+    /**
+     * Continue the install once, when the user comes back from granting unknown-sources. Never on any
+     * other resume: cancelling the system installer resumes the app too, and would reopen it forever.
+     */
     fun onResume() {
+        if (!awaitingInstallPermission) return
+        awaitingInstallPermission = false
         if (_state.value is UpdateUiState.ReadyToInstall && installer.canInstall()) {
             downloadedApk?.let(installer::install)
         }

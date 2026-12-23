@@ -33,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,6 +75,7 @@ fun ProfileScreen(
     profileViewModel: ProfileViewModel = hiltViewModel(),
 ) {
     val user by authViewModel.user.collectAsStateWithLifecycle()
+    val needsSignInToSync by authViewModel.needsSignInToSync.collectAsStateWithLifecycle()
     val activeProfile by profileViewModel.activeProfile.collectAsStateWithLifecycle()
 
     var showSignOutDialog by remember { mutableStateOf(false) }
@@ -108,6 +110,7 @@ fun ProfileScreen(
 
         if (user != null) {
             SignedInHeader(user = user!!)
+            if (needsSignInToSync) SyncPausedNotice(onSignIn = onSignIn)
         } else {
             SignedOutHeader(onSignIn = onSignIn)
         }
@@ -260,6 +263,42 @@ private fun SignedInHeader(
                         color = Brand.OnSurfaceDim,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncPausedNotice(onSignIn: () -> Unit) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = Brand.Surface,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = "Sign in again to sync",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Brand.Amber,
+                )
+                Text(
+                    text = "This phone isn't syncing right now.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Brand.OnSurfaceDim,
+                )
+            }
+            TextButton(
+                onClick = onSignIn,
+                colors = ButtonDefaults.textButtonColors(contentColor = Brand.Cyan),
+            ) {
+                Text("Sign in", style = MaterialTheme.typography.labelLarge)
             }
         }
     }

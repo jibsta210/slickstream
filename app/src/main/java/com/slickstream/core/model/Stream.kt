@@ -153,6 +153,8 @@ data class StreamStatus(
     /** libtorrent is hash-verifying already-on-disk data (cached reopen / resume) — rate + seeders read
      *  0 but it is NOT a stall. Lets the chunk bar show "checking cached data" instead of a false "stalled". */
     val isChecking: Boolean = false,
+    /** The rest of this file does not fit on the device, even after clearing old cache. */
+    val lowStorage: Boolean = false,
 )
 
 /** Persisted resume point for a movie or a specific episode. */

@@ -22,3 +22,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "SlickStream"
 include(":app")
+include(":baselineprofile")

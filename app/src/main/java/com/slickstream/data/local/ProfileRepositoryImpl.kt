@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -62,13 +63,16 @@ class ProfileRepositoryImpl @Inject constructor(
     override fun observeProfiles(): Flow<List<Profile>> =
         dao.observeAll().map { rows -> rows.map(ProfileEntity::toProfile) }
 
-    override val activeProfileId: StateFlow<String> =
+    override val storedProfileId: Flow<String> =
         dataStore.data
             .map { it[KEY_ACTIVE_PROFILE] ?: DEFAULT_PROFILE_ID }
-            .stateIn(scope, SharingStarted.Eagerly, DEFAULT_PROFILE_ID)
+            .distinctUntilChanged()
+
+    override val activeProfileId: StateFlow<String> =
+        storedProfileId.stateIn(scope, SharingStarted.Eagerly, DEFAULT_PROFILE_ID)
 
     override val activeProfile: StateFlow<Profile?> =
-        combine(activeProfileId, observeProfiles()) { id, profiles ->
+        combine(storedProfileId, observeProfiles()) { id, profiles ->
             profiles.firstOrNull { it.id == id }
                 ?: profiles.firstOrNull { it.id == DEFAULT_PROFILE_ID }
                 ?: profiles.firstOrNull()

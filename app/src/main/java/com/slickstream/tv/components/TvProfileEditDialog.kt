@@ -13,9 +13,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.runtime.Composable
@@ -98,78 +100,84 @@ fun TvProfileEditDialog(
             Surface(
                 shape = RoundedCornerShape(22.dp),
                 colors = androidx.tv.material3.SurfaceDefaults.colors(containerColor = Brand.Surface),
-                modifier = Modifier.width(600.dp),
+                modifier = Modifier.padding(vertical = 16.dp).width(600.dp),
             ) {
-                Column(
-                    modifier = Modifier.padding(32.dp),
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
-                ) {
-                    Text(title, style = MaterialTheme.typography.titleLarge, color = Brand.OnSurface)
-
-                    // Name field
-                    Text("Name", style = MaterialTheme.typography.bodyLarge, color = Brand.OnSurfaceDim)
-                    Box(
+                Column(modifier = Modifier.padding(24.dp)) {
+                    // The fields scroll; the buttons sit outside so a 540dp-tall TV can never squash them.
+                    Column(
                         modifier = Modifier
-                            .border(2.dp, Brand.Violet, RoundedCornerShape(12.dp))
-                            .background(Brand.SurfaceVariant, RoundedCornerShape(12.dp))
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState())
+                            .padding(bottom = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        BasicTextField(
-                            value = name,
-                            onValueChange = { name = it.take(24) },
-                            singleLine = true,
-                            textStyle = TextStyle(color = Brand.OnSurface, fontSize = 20.sp),
-                            cursorBrush = SolidColor(Brand.Violet),
+                        Text(title, style = MaterialTheme.typography.titleLarge, color = Brand.OnSurface)
+
+                        // Name field
+                        Text("Name", style = MaterialTheme.typography.bodyLarge, color = Brand.OnSurfaceDim)
+                        Box(
                             modifier = Modifier
-                                .width(520.dp)
-                                .focusRequester(nameFocus),
-                        )
-                    }
-
-                    // Kids toggle
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Kids profile", style = MaterialTheme.typography.titleMedium, color = Brand.OnSurface)
-                            Text(
-                                "A family-friendly home with kid-safe rows.",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = Brand.OnSurfaceDim,
+                                .border(2.dp, Brand.Violet, RoundedCornerShape(12.dp))
+                                .background(Brand.SurfaceVariant, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                        ) {
+                            BasicTextField(
+                                value = name,
+                                onValueChange = { name = it.take(24) },
+                                singleLine = true,
+                                textStyle = TextStyle(color = Brand.OnSurface, fontSize = 20.sp),
+                                cursorBrush = SolidColor(Brand.Violet),
+                                modifier = Modifier
+                                    .width(520.dp)
+                                    .focusRequester(nameFocus),
                             )
                         }
-                        Switch(checked = isKids, onCheckedChange = { isKids = it })
-                    }
 
-                    // Colour picker
-                    Text("Colour", style = MaterialTheme.typography.titleMedium, color = Brand.OnSurface)
-                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        ProfileAvatarColors.forEachIndexed { index, _ ->
-                            val normalized = ((colorIndex % ProfileAvatarColors.size) + ProfileAvatarColors.size) % ProfileAvatarColors.size
-                            ColorSwatch(
-                                color = profileAvatarColor(index),
-                                selected = index == normalized,
-                                onClick = { colorIndex = index },
-                            )
+                        // Kids toggle
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Kids profile", style = MaterialTheme.typography.titleMedium, color = Brand.OnSurface)
+                                Text(
+                                    "A family-friendly home with kid-safe rows.",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = Brand.OnSurfaceDim,
+                                )
+                            }
+                            Switch(checked = isKids, onCheckedChange = { isKids = it })
                         }
-                    }
 
-                    // Avatar picker — the name's initial (index 0) plus a row of emoji faces. D-pad
-                    // scrolls the row; the chosen face shows on the selected colour.
-                    Text("Avatar", style = MaterialTheme.typography.titleMedium, color = Brand.OnSurface)
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items((0 until profileAvatarOptionCount).toList()) { idx ->
-                            AvatarSwatch(
-                                emoji = profileAvatarEmoji(idx),
-                                initial = name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "A",
-                                tint = profileAvatarColor(colorIndex),
-                                selected = idx == avatarIndex,
-                                onClick = { avatarIndex = idx },
-                            )
+                        // Colour picker
+                        Text("Colour", style = MaterialTheme.typography.titleMedium, color = Brand.OnSurface)
+                        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            ProfileAvatarColors.forEachIndexed { index, _ ->
+                                val normalized = ((colorIndex % ProfileAvatarColors.size) + ProfileAvatarColors.size) % ProfileAvatarColors.size
+                                ColorSwatch(
+                                    color = profileAvatarColor(index),
+                                    selected = index == normalized,
+                                    onClick = { colorIndex = index },
+                                )
+                            }
+                        }
+
+                        // Avatar picker — the name's initial (index 0) plus a row of emoji faces. D-pad
+                        // scrolls the row; the chosen face shows on the selected colour.
+                        Text("Avatar", style = MaterialTheme.typography.titleMedium, color = Brand.OnSurface)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items((0 until profileAvatarOptionCount).toList()) { idx ->
+                                AvatarSwatch(
+                                    emoji = profileAvatarEmoji(idx),
+                                    initial = name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "A",
+                                    tint = profileAvatarColor(colorIndex),
+                                    selected = idx == avatarIndex,
+                                    onClick = { avatarIndex = idx },
+                                )
+                            }
                         }
                     }
 
                     // Actions
                     Row(
-                        modifier = Modifier.padding(top = 8.dp),
+                        modifier = Modifier.padding(top = 14.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {

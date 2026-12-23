@@ -7,6 +7,7 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
     alias(libs.plugins.hilt)
+    alias(libs.plugins.baselineprofile)
 }
 
 // Firebase is optional: only apply the google-services plugin once the user drops their
@@ -64,7 +65,7 @@ android {
         // ~25 MB of duplicate libtorrent .so files. Add them back here if you need an x86 emulator.
         ndk {
             abiFilters += if (providers.gradleProperty("castEmulatorTest").orNull == "true") {
-                listOf("x86_64")
+                listOf("x86_64", "x86")
             } else listOf("arm64-v8a", "armeabi-v7a")
         }
         buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"${secret("GOOGLE_WEB_CLIENT_ID")}\"")
@@ -125,6 +126,10 @@ dependencies {
     // SIDELOADED (in-app updater, no Play Store), so without this every install runs fully JIT-cold
     // until ART re-profiles from scratch — visibly janky first sessions on weak TV boxes.
     implementation(libs.androidx.profileinstaller)
+    // This app's OWN hot code (startup, Home, scrolling, details), pre-compiled at install. Refresh with
+    //   ./gradlew :app:generateReleaseBaselineProfile -PcastEmulatorTest=true
+    // against a running phone + TV emulator; the result is committed under src/release/generated.
+    baselineProfile(project(":baselineprofile"))
     implementation(libs.androidx.core.splashscreen)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)

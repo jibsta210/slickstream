@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -27,8 +29,8 @@ import com.slickstream.ui.theme.Brand
 /**
  * A styled, brand-themed confirmation dialog for the TV UI — never the native AlertDialog look.
  *
- * Both buttons are D-pad focusable (the confirm button takes initial focus path naturally as the
- * trailing element). Back press + clicking the scrim both dismiss as cancel. [destructive] paints
+ * Both buttons are D-pad focusable. A [destructive] dialog opens on the dismiss button, so a double
+ * press of OK can't delete anything; otherwise it opens on the confirm button. Back press + clicking the scrim both dismiss as cancel. [destructive] paints
  * the confirm button in the brand error red for "sign out" / "clear" actions.
  */
 @Composable
@@ -41,6 +43,7 @@ fun TvConfirmDialog(
     destructive: Boolean = false,
     dismissLabel: String = "Cancel",
 ) {
+    val initialFocus = remember { TvFocusAnchor() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -49,6 +52,7 @@ fun TvConfirmDialog(
             usePlatformDefaultWidth = false,
         ),
     ) {
+        LaunchedEffect(Unit) { initialFocus.requestUntilFocused() }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -84,7 +88,8 @@ fun TvConfirmDialog(
                             onClick = onDismiss,
                             container = Brand.SurfaceVariant,
                             focusedContainer = Brand.SurfaceVariant,
-                            ring = Brand.OnSurfaceDim,
+                            ring = Color.White,
+                            focusAnchor = initialFocus.takeIf { destructive },
                         )
                         DialogButton(
                             label = confirmLabel,
@@ -92,6 +97,7 @@ fun TvConfirmDialog(
                             container = if (destructive) Brand.Error else Brand.Violet,
                             focusedContainer = if (destructive) Brand.Error else Brand.Violet,
                             ring = Color.White,
+                            focusAnchor = initialFocus.takeUnless { destructive },
                         )
                     }
                 }
@@ -107,6 +113,7 @@ private fun DialogButton(
     container: Color,
     focusedContainer: Color,
     ring: Color,
+    focusAnchor: TvFocusAnchor?,
 ) {
     val shape = RoundedCornerShape(12.dp)
     Surface(
@@ -125,6 +132,7 @@ private fun DialogButton(
             ),
         ),
         scale = ClickableSurfaceDefaults.scale(scale = 1f, focusedScale = 1.05f),
+        modifier = Modifier.tvFocusAnchor(focusAnchor),
     ) {
         Text(
             text = label,

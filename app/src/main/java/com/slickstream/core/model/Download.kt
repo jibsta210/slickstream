@@ -31,6 +31,8 @@ data class Download(
     val totalBytes: Long,
     val addedAt: Long,
     val profileId: String,
+    /** Why it failed, when there is something the user can do about it. Not stored. */
+    val note: String? = null,
 ) {
     /** 0f..1f completion. */
     val progress: Float

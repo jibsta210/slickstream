@@ -51,8 +51,9 @@ class SourceStatusStore @Inject constructor(
     fun key(item: MediaItem) = key(item.id, item.mediaType)
 
     private fun republishCamOnly() {
+        val now = System.currentTimeMillis()
         _camOnlyKeys.value = map.values.asSequence()
-            .filter { it.hasSources && it.camOnly }
+            .filter { it.isCurrentCam(now) }
             .map { key(it.mediaId, it.mediaType) }
             .toSet()
     }
@@ -68,30 +69,31 @@ class SourceStatusStore @Inject constructor(
     /** True when we RECENTLY confirmed this title has nothing to play. Unknown/stale = false (show it). */
     fun isKnownEmpty(mediaId: Int, mediaType: MediaType): Boolean {
         val e = map[key(mediaId, mediaType)] ?: return false
-        return !e.hasSources && System.currentTimeMillis() - e.checkedAt < EMPTY_TTL_MS
+        return !e.hasSources && System.currentTimeMillis() - e.checkedAt < SOURCE_EMPTY_TTL_MS
     }
 
-    /** True when we RECENTLY confirmed this title has ONLY CAM/TS releases. */
-    fun isCamOnly(mediaId: Int, mediaType: MediaType): Boolean {
-        val e = map[key(mediaId, mediaType)] ?: return false
-        return e.hasSources && e.camOnly && System.currentTimeMillis() - e.checkedAt < CAM_TTL_MS
-    }
-
-    /** True when this title's availability is worth probing (never checked, or an empty verdict aged out). */
-    fun shouldProbe(mediaId: Int, mediaType: MediaType): Boolean {
-        val e = map[key(mediaId, mediaType)] ?: return true
-        return !e.hasSources && System.currentTimeMillis() - e.checkedAt >= EMPTY_TTL_MS
-    }
+    /** True when this title's availability is worth probing (never checked, or its verdict aged out). */
+    fun shouldProbe(mediaId: Int, mediaType: MediaType): Boolean =
+        map[key(mediaId, mediaType)]?.isDueForProbe(System.currentTimeMillis()) ?: true
 
     /** Drop titles we RECENTLY confirmed unplayable. Unknowns pass — lists never wait on the network. */
     fun filterBrowsable(items: List<MediaItem>): List<MediaItem> =
         items.filterNot { isKnownEmpty(it.id, it.mediaType) }
+}
 
-    private companion object {
-        /** How long a "no sources" verdict suppresses a title before it's re-checked. */
-        const val EMPTY_TTL_MS = 12L * 60 * 60 * 1000
+/** How long a "no sources" verdict suppresses a title before it's re-checked. */
+internal const val SOURCE_EMPTY_TTL_MS = 12L * 60 * 60 * 1000
 
-        /** How long a CAM-only badge persists before it's re-checked (a WEB-DL usually lands within days). */
-        const val CAM_TTL_MS = 3L * 24 * 60 * 60 * 1000
-    }
+/** How long a CAM-only badge persists before it's re-checked (a WEB-DL usually lands within days). */
+internal const val SOURCE_CAM_TTL_MS = 3L * 24 * 60 * 60 * 1000
+
+/** Only CAM/TS releases existed when this title was last checked, and that check is still recent. */
+internal fun SourceStatusEntity.isCurrentCam(now: Long): Boolean =
+    hasSources && camOnly && now - checkedAt < SOURCE_CAM_TTL_MS
+
+/** An empty or CAM-only verdict old enough to check again. A clean one never needs it. */
+internal fun SourceStatusEntity.isDueForProbe(now: Long): Boolean = when {
+    !hasSources -> now - checkedAt >= SOURCE_EMPTY_TTL_MS
+    camOnly -> now - checkedAt >= SOURCE_CAM_TTL_MS
+    else -> false
 }

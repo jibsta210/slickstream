@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
@@ -23,12 +25,12 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
@@ -46,6 +48,12 @@ import com.slickstream.core.model.Download
 import com.slickstream.core.model.DownloadStatus
 import com.slickstream.core.model.MediaType
 import com.slickstream.feature.downloads.DownloadsViewModel
+import com.slickstream.tv.components.ConsumeOnResume
+import com.slickstream.tv.components.TvConfirmDialog
+import com.slickstream.tv.components.TvFocusAnchor
+import com.slickstream.tv.components.bringItemIntoComposition
+import com.slickstream.tv.components.rememberTvFocusTicket
+import com.slickstream.tv.components.tvFocusAnchor
 import com.slickstream.ui.theme.Brand
 
 /**
@@ -60,12 +68,48 @@ fun TvDownloadsScreen(
 ) {
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
 
-    val firstFocus = remember { FocusRequester() }
-    LaunchedEffect(downloads.isEmpty()) {
-        if (downloads.isNotEmpty()) repeat(12) {
-            kotlinx.coroutines.delay(40)
-            if (runCatching { firstFocus.requestFocus() }.isSuccess) return@LaunchedEffect
-        }
+    val keys = remember(downloads) { downloads.map { it.key } }
+
+    // Focus is given to a ROW, by key: the first one on arrival, the one just played on the way back, or
+    // a neighbour when the focused row is deleted (its button is destroyed along with it).
+    val focusTicket = rememberTvFocusTicket()
+    focusTicket.ConsumeOnResume()
+    val listState = rememberLazyListState()
+    val rowAnchor = remember { TvFocusAnchor() }
+    var focusKey by remember { mutableStateOf<String?>(null) }
+    suspend fun focusRow(key: String) {
+        val index = keys.indexOf(key).coerceAtLeast(0)
+        focusKey = keys.getOrNull(index) ?: return
+        rowAnchor.reset()
+        listState.bringItemIntoComposition(index)
+        rowAnchor.requestUntilFocused()
+    }
+    LaunchedEffect(keys.isEmpty()) {
+        if (keys.isNotEmpty()) focusRow(focusTicket.pendingItem)
+    }
+
+    var pendingDelete by remember { mutableStateOf<Download?>(null) }
+    var deleted by remember { mutableStateOf<DeletedRow?>(null) }
+    LaunchedEffect(keys, deleted) {
+        val gone = deleted ?: return@LaunchedEffect
+        if (gone.key in keys) return@LaunchedEffect
+        focusRow(gone.focusNext.orEmpty())
+        deleted = null
+    }
+    pendingDelete?.let { d ->
+        TvConfirmDialog(
+            title = "Delete download?",
+            message = listOf(d.title, d.subtitle).filter { it.isNotBlank() }.joinToString(" · ") +
+                " will be removed from this device.",
+            confirmLabel = "Delete",
+            destructive = true,
+            onConfirm = {
+                deleted = DeletedRow(d.key, neighbourKey(keys, d.key))
+                viewModel.delete(d)
+                pendingDelete = null
+            },
+            onDismiss = { pendingDelete = null },
+        )
     }
 
     Column(
@@ -89,15 +133,20 @@ fun TvDownloadsScreen(
             )
         } else {
             LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(bottom = 27.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.width(880.dp),
             ) {
                 items(downloads, key = { it.key }) { d ->
                     TvDownloadRow(
                         download = d,
-                        focusRequester = if (d.key == downloads.first().key) firstFocus else null,
-                        onPlay = { onPlay(d.mediaType, d.mediaId, d.season, d.episode) },
-                        onDelete = { viewModel.delete(d) },
+                        focusAnchor = rowAnchor.takeIf { d.key == focusKey },
+                        onPlay = {
+                            focusTicket.record("", d.key)
+                            onPlay(d.mediaType, d.mediaId, d.season, d.episode)
+                        },
+                        onDelete = { pendingDelete = d },
                         onRetry = { viewModel.retry(d) },
                     )
                 }
@@ -106,10 +155,20 @@ fun TvDownloadsScreen(
     }
 }
 
+/** A row being deleted, and the row that takes focus once it is gone. */
+private data class DeletedRow(val key: String, val focusNext: String?)
+
+/** The row after [key], or the one before it when [key] is last. Null when it is the only one. */
+internal fun neighbourKey(keys: List<String>, key: String): String? {
+    val index = keys.indexOf(key)
+    if (index < 0) return keys.firstOrNull()
+    return keys.getOrNull(index + 1) ?: keys.getOrNull(index - 1)
+}
+
 @Composable
 private fun TvDownloadRow(
     download: Download,
-    focusRequester: FocusRequester?,
+    focusAnchor: TvFocusAnchor?,
     onPlay: () -> Unit,
     onDelete: () -> Unit,
     onRetry: () -> Unit,
@@ -132,7 +191,7 @@ private fun TvDownloadRow(
             ),
             scale = ClickableSurfaceDefaults.scale(scale = 1f, focusedScale = 1.02f),
             modifier = Modifier
-                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+                .tvFocusAnchor(focusAnchor)
                 .weight(1f)
                 .height(108.dp),
         ) {
@@ -159,7 +218,7 @@ private fun TvDownloadRow(
                             Spacer(Modifier.width(8.dp))
                             Text("Downloaded${d.quality.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""}", style = MaterialTheme.typography.bodyMedium, color = Color(0xFF22C55E))
                         }
-                        DownloadStatus.FAILED -> Text("Failed — select to retry", style = MaterialTheme.typography.bodyMedium, color = Brand.Error)
+                        DownloadStatus.FAILED -> Text(d.note ?: "Failed — select to retry", style = MaterialTheme.typography.bodyMedium, color = Brand.Error)
                         DownloadStatus.QUEUED -> Text("Queued…", style = MaterialTheme.typography.bodyMedium, color = Brand.OnSurfaceDim)
                         else -> {
                             Box(

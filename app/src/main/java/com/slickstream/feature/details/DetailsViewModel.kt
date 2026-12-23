@@ -1,5 +1,6 @@
 package com.slickstream.feature.details
 
+import android.content.Context
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -11,6 +12,7 @@ import com.slickstream.core.model.MediaType
 import com.slickstream.core.model.Season
 import com.slickstream.core.model.WatchHistoryItem
 import com.slickstream.core.common.DeviceProfile
+import com.slickstream.core.common.isOnUnmeteredNetwork
 import com.slickstream.core.repository.CatalogRepository
 import com.slickstream.core.repository.LibraryRepository
 import com.slickstream.core.repository.SourceRepository
@@ -19,8 +21,11 @@ import com.slickstream.data.settings.SettingsRepository
 import com.slickstream.data.source.StreamPicker
 import com.slickstream.navigation.NavArg
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.Job
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -37,6 +42,8 @@ data class DetailsUiState(
     val isLoading: Boolean = true,
     val errorMessage: String? = null,
     val details: MediaDetails? = null,
+    /** The tapped card, shown while [details] is still loading. Null when opened without one. */
+    val preview: MediaItem? = null,
     val similar: List<MediaItem> = emptyList(),
     /** Seasons that actually have episodes (filters out specials with 0). Empty for movies. */
     val seasons: List<Season> = emptyList(),
@@ -70,6 +77,7 @@ data class ResumeTarget(val season: Int?, val episode: Int?, val label: String)
 
 @HiltViewModel
 class DetailsViewModel @Inject constructor(
+    @ApplicationContext private val appContext: Context,
     private val catalogRepository: CatalogRepository,
     private val libraryRepository: LibraryRepository,
     private val sourceRepository: SourceRepository,
@@ -111,6 +119,10 @@ class DetailsViewModel @Inject constructor(
 
     /** Single-flight prewarm job — cancelled+replaced on season switch so it can't stack. */
     private var warmJob: Job? = null
+    private var loadJob: Job? = null
+
+    /** The season most likely to be shown, fetched alongside the details instead of after them. */
+    private var episodesAhead: Pair<Int, Deferred<DataResult<List<Episode>>>>? = null
 
     private val mediaType: MediaType =
         MediaType.fromName(savedStateHandle.get<String>(NavArg.MEDIA_TYPE))
@@ -143,6 +155,12 @@ class DetailsViewModel @Inject constructor(
                 .toMap()
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
+    /** Most-recent history row for THIS title (observeHistory is ordered newest-first). Drives the
+     *  Play button's resume/next-episode target; kept so [updateResumeTarget] can re-run once the
+     *  seasons resolve (which it needs to know a season's last episode). Declared before `init`, which can
+     *  already set it. */
+    private var latestHistory: WatchHistoryItem? = null
+
     init {
         load()
         // Reactively mirror watch progress into the episode bars / movie-watched flag. This VM survives
@@ -154,11 +172,6 @@ class DetailsViewModel @Inject constructor(
             .onEach { rows -> applyWatchHistory(rows) }
             .launchIn(viewModelScope)
     }
-
-    /** Most-recent history row for THIS title (observeHistory is ordered newest-first). Drives the
-     *  Play button's resume/next-episode target; kept so [updateResumeTarget] can re-run once the
-     *  seasons resolve (which it needs to know a season's last episode). */
-    private var latestHistory: WatchHistoryItem? = null
 
     /** Fold the live history feed into [DetailsUiState.episodeProgress] / [DetailsUiState.isMovieWatched]
      *  for THIS title and the currently-selected season. Cheap and idempotent — only writes on change. */
@@ -189,31 +202,9 @@ class DetailsViewModel @Inject constructor(
     private fun updateResumeTarget() {
         val state = _uiState.value
         val latest = latestHistory
-        val target = if (mediaType == MediaType.MOVIE) {
-            when {
-                latest == null || latest.progress.positionMs <= 0L -> ResumeTarget(null, null, "Play")
-                latest.progress.isFinished -> ResumeTarget(null, null, "Play again")
-                else -> ResumeTarget(null, null, "Resume")
-            }
-        } else if (latest == null) {
-            val s = state.seasons.firstOrNull()?.seasonNumber ?: 1
-            ResumeTarget(s, 1, "Play S${s}E1")
-        } else {
-            val s = latest.progress.season ?: 1
-            val e = latest.progress.episode ?: 1
-            if (!latest.progress.isFinished) {
-                ResumeTarget(s, e, "Resume S${s}E$e")
-            } else {
-                // Finished -> next episode (cross the season boundary when the seasons are known).
-                val epCount = state.seasons.firstOrNull { it.seasonNumber == s }?.episodeCount ?: Int.MAX_VALUE
-                when {
-                    e < epCount -> ResumeTarget(s, e + 1, "Play S${s}E${e + 1}")
-                    else -> state.seasons.firstOrNull { it.seasonNumber > s }
-                        ?.let { ResumeTarget(it.seasonNumber, 1, "Play S${it.seasonNumber}E1") }
-                        ?: ResumeTarget(s, e, "Replay S${s}E$e")  // whole series watched
-                }
-            }
-        }
+        val target = resumeTargetFor(
+            mediaType, latest?.progress, state.seasons, state.details?.latestAiredEpisode(),
+        )
         // "Start over" is offered whenever the thing Play would RESUME is genuinely part-watched —
         // for a movie, and (new) for a series whose resume target is the in-progress episode. It is
         // NOT offered when Play would start something fresh (next episode / never watched), where
@@ -241,11 +232,22 @@ class DetailsViewModel @Inject constructor(
             )
             return
         }
-        _uiState.value = DetailsUiState(isLoading = true)
-        viewModelScope.launch {
+        loadJob?.cancel()
+        episodesAhead?.second?.cancel()
+        episodesAhead = null
+        _uiState.value = DetailsUiState(
+            isLoading = true,
+            preview = MediaPreviews.get(mediaId, mediaType),
+        )
+        loadSimilar()
+        if (mediaType == MediaType.TV) fetchLikelySeason()
+        loadJob = viewModelScope.launch {
             when (val result = catalogRepository.getDetails(mediaId, mediaType)) {
                 is DataResult.Success -> {
                     val details = result.data
+                    // The parallel observeHistory() collector may not have delivered yet, so read a
+                    // snapshot: both the resume target and the initial season depend on it.
+                    if (latestHistory == null) latestHistory = readLatestHistory()
                     // Only seasons that contain real episodes; specials (season 0) and empty
                     // placeholder seasons are dropped so the selector stays clean.
                     val playableSeasons = details.seasons
@@ -260,15 +262,10 @@ class DetailsViewModel @Inject constructor(
                     // Now that seasons (with episode counts) are known, derive where Play should go.
                     updateResumeTarget()
                     // Default-select the season you were LAST WATCHING (so reopening a show you're deep
-                    // into doesn't dump you back on Season 1), falling back to the first season. Read a
-                    // history snapshot here because the parallel observeHistory() collector may not have
-                    // populated latestHistory yet.
+                    // into doesn't dump you back on Season 1), falling back to the first season.
                     if (details.item.mediaType == MediaType.TV) {
-                        val lastWatchedSeason = runCatching {
-                            libraryRepository.observeHistory().first()
-                                .firstOrNull { it.media.id == mediaId && it.media.mediaType == mediaType }
-                                ?.progress?.season
-                        }.getOrNull()?.takeIf { s -> playableSeasons.any { it.seasonNumber == s } }
+                        val lastWatchedSeason = latestHistory?.progress?.season
+                            ?.takeIf { s -> playableSeasons.any { it.seasonNumber == s } }
                         val initialSeason = lastWatchedSeason ?: playableSeasons.firstOrNull()?.seasonNumber
                         initialSeason?.let { selectSeason(it) }
                     } else {
@@ -278,7 +275,6 @@ class DetailsViewModel @Inject constructor(
                         refreshMovieWatched()
                         warmSource(details, season = null, episode = null)
                     }
-                    loadSimilar()
                 }
 
                 is DataResult.Error -> {
@@ -289,6 +285,33 @@ class DetailsViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    /** Newest saved row for this title, or null. */
+    private suspend fun readLatestHistory(): WatchHistoryItem? = try {
+        libraryRepository.observeHistory().first()
+            .firstOrNull { it.media.id == mediaId && it.media.mediaType == mediaType }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** Start on the season [load] will most likely select: the one last watched, else season 1. */
+    private fun fetchLikelySeason() {
+        viewModelScope.launch {
+            val season = (latestHistory ?: readLatestHistory())?.progress?.season?.takeIf { it > 0 } ?: 1
+            // Details got there first and already picked a season.
+            if (_uiState.value.details != null || episodesAhead != null) return@launch
+            episodesAhead = season to viewModelScope.async { catalogRepository.getEpisodes(mediaId, season) }
+        }
+    }
+
+    /** [season]'s episodes, taking over the early fetch when it was for this season and worked. */
+    private suspend fun episodesOf(season: Int): DataResult<List<Episode>> {
+        val ahead = episodesAhead?.takeIf { it.first == season }?.second
+        episodesAhead = null
+        return (ahead?.await() as? DataResult.Success) ?: catalogRepository.getEpisodes(mediaId, season)
     }
 
     private fun loadSimilar() {
@@ -317,9 +340,10 @@ class DetailsViewModel @Inject constructor(
                 }
                 if (list.isEmpty()) return@launch
                 val settings = settingsRepository.current()
-                // Same display clamp as the player's pickPreferred — the prewarm must warm the SAME
-                // source the player will pick, or the prefetch is wasted.
-                val warmTier = minOf(settings.wifiQuality.maxTier, deviceProfile.maxDisplayTier)
+                // Same network cap and display clamp as the player's pickPreferred — the prewarm must warm
+                // the SAME source the player will pick, or the prefetch is wasted.
+                val quality = if (appContext.isOnUnmeteredNetwork()) settings.wifiQuality else settings.cellularQuality
+                val warmTier = minOf(quality.maxTier, deviceProfile.maxDisplayTier)
                 val best = StreamPicker.pickDirect(list, warmTier, deviceProfile.isLowPower)
                     ?: StreamPicker.pick(list, warmTier, settings.streamSize, deviceProfile.isLowPower)
                     ?: return@launch
@@ -361,7 +385,7 @@ class DetailsViewModel @Inject constructor(
             episodeProgress = emptyMap(),
         )
         viewModelScope.launch {
-            when (val result = catalogRepository.getEpisodes(mediaId, seasonNumber)) {
+            when (val result = episodesOf(seasonNumber)) {
                 is DataResult.Success -> {
                     // Guard against a stale response if the user switched seasons quickly.
                     if (_uiState.value.selectedSeasonNumber == seasonNumber) {
@@ -375,14 +399,12 @@ class DetailsViewModel @Inject constructor(
                         // reset to empty), so the prewarm always warmed episode 1 while Play
                         // targeted the user's actual mid-season episode cold.
                         val progress = loadEpisodeProgress(seasonNumber, result.data)
-                        // Prewarm the first not-yet-finished episode of this season so Play is fast.
+                        // Prewarm the episode Play will open, so it starts fast.
                         val d = _uiState.value.details
-                        if (d != null) {
-                            val firstUnwatched = result.data
-                                .firstOrNull { (progress[it.episodeNumber] ?: 0f) < 0.92f }
-                                ?: result.data.firstOrNull()
-                            warmSource(d, season = seasonNumber, episode = firstUnwatched?.episodeNumber ?: 1)
-                        }
+                        val episode = warmEpisodeFor(
+                            seasonNumber, result.data, progress, _uiState.value.resumeTarget,
+                        )
+                        if (d != null && episode != null) warmSource(d, seasonNumber, episode)
                     }
                 }
 

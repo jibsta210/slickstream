@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -30,6 +29,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,6 +46,7 @@ import coil.compose.AsyncImage
 import com.slickstream.core.model.Download
 import com.slickstream.core.model.DownloadStatus
 import com.slickstream.core.model.MediaType
+import com.slickstream.feature.profile.ConfirmDialog
 import com.slickstream.ui.theme.Brand
 
 /**
@@ -58,12 +61,13 @@ fun DownloadsScreen(
     viewModel: DownloadsViewModel = hiltViewModel(),
 ) {
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+    var deleting by remember { mutableStateOf<Download?>(null) }
 
     Column(
         modifier = modifier.fillMaxSize().background(Brand.Background),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack) {
@@ -91,12 +95,28 @@ fun DownloadsScreen(
                     DownloadRow(
                         download = d,
                         onPlay = { onPlay(d.mediaType, d.mediaId, d.season, d.episode) },
-                        onDelete = { viewModel.delete(d) },
+                        onDelete = { deleting = d },
                         onRetry = { viewModel.retry(d) },
                     )
                 }
             }
         }
+    }
+
+    deleting?.let { d ->
+        ConfirmDialog(
+            title = "Delete download?",
+            message = listOf(d.title, d.subtitle).filter { it.isNotBlank() }.joinToString(" · ") +
+                " will be removed from this phone.",
+            confirmLabel = "Delete",
+            destructive = true,
+            onConfirm = {
+                // The live row: a download can finish while the question is on screen.
+                viewModel.delete(downloads.firstOrNull { it.key == d.key } ?: d)
+                deleting = null
+            },
+            onDismiss = { deleting = null },
+        )
     }
 }
 
@@ -137,7 +157,7 @@ private fun DownloadRow(download: Download, onPlay: () -> Unit, onDelete: () -> 
                     Spacer(Modifier.width(6.dp))
                     Text("Downloaded${d.quality.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""}${sizeSuffix(d.totalBytes)}", color = Color(0xFF22C55E), fontSize = 12.sp)
                 }
-                DownloadStatus.FAILED -> Text("Failed — tap to retry", color = Brand.Error, fontSize = 12.sp)
+                DownloadStatus.FAILED -> Text(d.note ?: "Failed — tap to retry", color = Brand.Error, fontSize = 12.sp)
                 DownloadStatus.QUEUED -> Text("Queued…", color = Brand.OnSurfaceDim, fontSize = 12.sp)
                 else -> {
                     LinearProgressIndicator(

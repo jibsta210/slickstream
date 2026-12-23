@@ -12,10 +12,12 @@ import com.slickstream.data.local.dao.SyncDao
 import com.slickstream.data.local.dao.WatchHistoryDao
 import com.slickstream.data.local.entity.FavoriteEntity
 import com.slickstream.data.local.entity.WatchHistoryEntity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -40,9 +42,11 @@ class LibraryRepositoryImpl @Inject constructor(
     // --- Favourites ---
 
     override fun observeFavorites(): Flow<List<FavoriteItem>> =
-        profileRepository.activeProfileId.flatMapLatest { pid ->
-            favoriteDao.observeAll(pid).map { rows -> rows.map(FavoriteEntity::toFavoriteItem) }
-        }
+        profileRepository.storedProfileId.flatMapLatest { pid ->
+            favoriteDao.observeAll(pid)
+                .distinctUntilChanged()
+                .map { rows -> rows.map(FavoriteEntity::toFavoriteItem) }
+        }.flowOn(Dispatchers.Default)
 
     override suspend fun isFavorite(id: Int, type: MediaType): Boolean {
         val pid = profileRepository.currentProfileId()
@@ -50,7 +54,7 @@ class LibraryRepositoryImpl @Inject constructor(
     }
 
     override fun observeIsFavorite(id: Int, type: MediaType): Flow<Boolean> =
-        profileRepository.activeProfileId.flatMapLatest { pid ->
+        profileRepository.storedProfileId.flatMapLatest { pid ->
             favoriteDao.observeIsFavorite(id, type, pid)
         }.distinctUntilChanged()
 
@@ -64,9 +68,11 @@ class LibraryRepositoryImpl @Inject constructor(
     // --- Watch history / continue watching ---
 
     override fun observeHistory(): Flow<List<WatchHistoryItem>> =
-        profileRepository.activeProfileId.flatMapLatest { pid ->
-            watchHistoryDao.observeAll(pid).map { rows -> rows.map(WatchHistoryEntity::toWatchHistoryItem) }
-        }
+        profileRepository.storedProfileId.flatMapLatest { pid ->
+            watchHistoryDao.observeAll(pid)
+                .distinctUntilChanged()
+                .map { rows -> rows.map(WatchHistoryEntity::toWatchHistoryItem) }
+        }.flowOn(Dispatchers.Default) // a long history is too much mapping for the collector's (main) thread
 
     override suspend fun saveProgress(item: MediaItem, progress: PlaybackProgress) {
         // UPSERT always — even a finished episode persists (as 'watched'). The "Continue watching"

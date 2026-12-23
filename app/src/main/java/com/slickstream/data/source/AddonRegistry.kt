@@ -3,13 +3,16 @@ package com.slickstream.data.source
 import android.content.Context
 import android.util.Log
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.preferencesDataStore
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -23,6 +26,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import retrofit2.HttpException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -32,8 +36,9 @@ import javax.inject.Singleton
  * On a daily cadence it pulls the community addon catalog, keeps only no-config addons that advertise a
  * "stream" resource, HEALTH-CHECKS each (does it actually return a playable stream for a known title?),
  * and caches the live ones — direct-HTTP (file-server) addons first. [SourceRepositoryImpl] then queries
- * this live set alongside the configured indexer. Dead addons drop out on the next refresh; if the whole
- * catalog is unreachable the last-good cache is kept and torrents remain the always-available fallback.
+ * this live set alongside the configured indexer. Dead addons drop out on the next refresh; if the
+ * catalog or most of the addons can't be reached, the last-good cache is kept and torrents remain the
+ * always-available fallback.
  *
  * Honest limits: this depends on the community catalog existing, and the set of genuinely-free DIRECT
  * addons fluctuates (some are torrent-backed or need a key — those are auto-excluded). It's best-effort
@@ -75,40 +80,50 @@ class AddonRegistry @Inject constructor(
             .toList()
 
         val sem = Semaphore(HEALTHCHECK_CONCURRENCY)
-        val working = coroutineScope {
+        val checks = coroutineScope {
             candidates.map { base -> async { sem.withPermit { healthCheck(base) } } }.awaitAll()
-        }.filterNotNull()
+        }
 
         // Keep only DIRECT (file-server) addons — torrents already come from the configured indexer, so
         // a torrent-only community addon adds nothing here. This is the "file-server-first" value-add.
-        val ordered = working.filter { it.isDirect }.map { it.base }.take(MAX_ACTIVE)
+        val ordered = candidates.filterIndexed { i, _ -> checks[i] == AddonCheck.DIRECT }.take(MAX_ACTIVE)
+        // Nothing found because nobody answered is a bad connection, not a verdict on the addons.
+        val inconclusive = ordered.isEmpty() && mostlyUnanswered(checks)
+        val now = System.currentTimeMillis()
         dataStore.edit {
-            it[KEY_URLS] = ordered.joinToString("\n")
-            it[KEY_TS] = System.currentTimeMillis()
+            // A list from an older CACHE_VERSION is always replaced: the bump exists to flush it.
+            val keepOld = inconclusive && it[KEY_VER] == CACHE_VERSION && !it[KEY_URLS].isNullOrBlank()
+            if (!keepOld) it[KEY_URLS] = ordered.joinToString("\n")
+            it[KEY_TS] = if (inconclusive) now - TTL_MS + RETRY_MS else now
             it[KEY_VER] = CACHE_VERSION
         }
         Log.i(TAG, "addon registry: ${ordered.size} direct stream addons healthy (of ${candidates.size} checked)")
     }
 
-    /** A working addon = its /stream endpoint returns at least one REAL playable stream for a
+    /** DIRECT = its /stream endpoint returns at least one REAL playable stream for a
      *  universally-available test title, within a short timeout. Crucially, a "direct" stream only
      *  counts if it isn't a "kindly configure this addon to access streams" PLACEHOLDER — many catalog
      *  addons advertise no config in their manifest yet return a single fake entry whose url is a
      *  debrid/config gate (the title literally says to configure it). Counting those as direct is what
      *  surfaced unplayable HTTPS sources; here they're rejected so the addon is dropped (we only keep
      *  direct addons), and torrents keep coming from the configured indexer regardless. */
-    private suspend fun healthCheck(base: String): WorkingAddon? = withTimeoutOrNull(HEALTHCHECK_TIMEOUT_MS) {
-        val resp = runCatching { api.getStreamsAt("${base}stream/movie/$TEST_ID.json") }.getOrNull()
-            ?: return@withTimeoutOrNull null
+    private suspend fun healthCheck(base: String): AddonCheck = withTimeoutOrNull(HEALTHCHECK_TIMEOUT_MS) {
+        val resp = try {
+            api.getStreamsAt("${base}stream/movie/$TEST_ID.json")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // A 4xx is a real reply ("nothing here"), bar timeout / rate limit. Anything else couldn't answer.
+            val replied = e is HttpException && e.code() in 400..499 && e.code() != 408 && e.code() != 429
+            return@withTimeoutOrNull if (replied) AddonCheck.UNUSABLE else AddonCheck.NO_ANSWER
+        }
         val realDirect = resp.streams.any { s ->
             !s.url.isNullOrBlank() && !StreamPicker.looksLikeConfigPrompt(
                 listOfNotNull(s.name, s.title, s.description).joinToString("\n")
             )
         }
-        val hasTorrent = resp.streams.any { !it.infoHash.isNullOrBlank() }
-        if (!realDirect && !hasTorrent) return@withTimeoutOrNull null
-        WorkingAddon(base, isDirect = realDirect)
-    }
+        if (realDirect) AddonCheck.DIRECT else AddonCheck.UNUSABLE
+    } ?: AddonCheck.NO_ANSWER
 
     /** Manifest base from a manifest URL, normalised to end in '/'. */
     private fun baseOf(manifestUrl: String): String =
@@ -125,13 +140,12 @@ class AddonRegistry @Inject constructor(
             }
         }
 
-    private data class WorkingAddon(val base: String, val isDirect: Boolean)
-
     private companion object {
         const val TAG = "AddonRegistry"
         const val CATALOG_URL = "https://stremio-addons.com/catalog.json"
         const val TEST_ID = "tt0111161"          // The Shawshank Redemption — present everywhere
         const val TTL_MS = 24L * 60 * 60 * 1000  // refresh at most once a day
+        const val RETRY_MS = 60L * 60 * 1000     // sooner when a refresh couldn't reach the addons
         const val MAX_CANDIDATES = 40            // bound the health-check fan-out
         const val HEALTHCHECK_CONCURRENCY = 8
         const val HEALTHCHECK_TIMEOUT_MS = 8_000L
@@ -145,4 +159,15 @@ class AddonRegistry @Inject constructor(
     }
 }
 
-private val Context.addonDataStore: DataStore<Preferences> by preferencesDataStore(name = "slick_addons")
+/** What one addon's health check found. */
+internal enum class AddonCheck { DIRECT, UNUSABLE, NO_ANSWER }
+
+/** True when a refresh says more about the connection than about the addons. */
+internal fun mostlyUnanswered(checks: List<AddonCheck>): Boolean =
+    checks.count { it == AddonCheck.NO_ANSWER } * 2 > checks.size
+
+private val Context.addonDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "slick_addons",
+    // A damaged file would otherwise throw on every launch; start again from defaults instead.
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)

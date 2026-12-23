@@ -1,12 +1,16 @@
 package com.slickstream.data.tmdb
 
+import com.slickstream.core.catalog.RegionFilter
 import com.slickstream.core.model.DataResult
 import com.slickstream.core.model.Episode
 import com.slickstream.core.model.Genre
 import com.slickstream.core.model.MediaDetails
 import com.slickstream.core.model.MediaItem
 import com.slickstream.core.model.MediaType
+import com.slickstream.core.repository.CatalogPage
 import com.slickstream.core.repository.CatalogRepository
+import com.slickstream.data.tmdb.dto.MediaListItemDto
+import com.slickstream.data.tmdb.dto.PagedDto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +19,9 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import retrofit2.HttpException
@@ -38,28 +45,34 @@ class CatalogRepositoryImpl @Inject constructor(
     private val io: CoroutineDispatcher = Dispatchers.IO
 
     // Live mirror of the "hide Indian content" toggle so the sync list filters add zero latency.
-    @Volatile private var hideIndian = false
+    // Null until the setting has been read; lists wait for it so a cold start can't skip the filter.
+    private val hideIndian = MutableStateFlow<Boolean?>(null)
+    private val scope = CoroutineScope(SupervisorJob() + io)
     init {
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            runCatching { settings.settings.collect { hideIndian = it.hideIndianContent } }
+        scope.launch {
+            try {
+                settings.settings.collect { hideIndian.value = it.hideIndianContent }
+            } catch (e: IOException) {
+                hideIndian.compareAndSet(null, false) // unreadable settings: show lists unfiltered
+            }
         }
     }
 
-    /** Original-language codes treated as "Indian content" for the hide-Indian-content filter. */
-    private val INDIAN_LANGS = setOf("hi", "ta", "te", "ml", "kn", "bn", "pa", "gu", "mr", "or", "as")
+    /** Home's rails, Details and the player all ask for the same documents within seconds. */
+    private val detailsCache = ResultCache<String, MediaDetails>(CACHE_ENTRIES, CACHE_TTL_MS, scope)
+    private val episodesCache = ResultCache<String, List<Episode>>(CACHE_ENTRIES, CACHE_TTL_MS, scope)
 
     /** Drop titles RECENTLY confirmed to have no playable sources (an unreleased film trending at #1
      *  must not headline the hero) AND — when the user opted in — Indian-language films/TV. Synchronous
      *  in-memory lookups, zero latency; unknown source-status passes so lists never wait on an indexer.
      *  Applied to every BROWSE list this repository returns. */
-    private fun List<MediaItem>.browsable(): List<MediaItem> =
+    private suspend fun List<MediaItem>.browsable(): List<MediaItem> =
         sourceStatus.filterBrowsable(this).regionFiltered()
 
     /** The region filter alone — for surfaces (search) that must still hide Indian content but should
      *  NOT be source-status-filtered (hiding an explicitly searched title reads as "app doesn't have it"). */
-    private fun List<MediaItem>.regionFiltered(): List<MediaItem> =
-        if (!hideIndian) this
-        else filterNot { it.originalLanguage?.lowercase() in INDIAN_LANGS }
+    private suspend fun List<MediaItem>.regionFiltered(): List<MediaItem> =
+        if (hideIndian.filterNotNull().first()) filterNot(RegionFilter::isIndian) else this
 
     // --- Kids-profile quarantine ------------------------------------------------------------------
     // Gated HERE, in the repository, so EVERY surface inherits it — Home rows, the Movies/TV catalog
@@ -67,8 +80,9 @@ class CatalogRepositoryImpl @Inject constructor(
     // check. A kids profile only ever sees PG-13-and-below movies and TV-14-and-below shows, with
     // kid-focused rows by default.
 
-    /** True while the ACTIVE profile is a kids profile. */
-    private val kids: Boolean get() = profiles.activeProfile.value?.isKids == true
+    /** True while the ACTIVE profile is a kids profile. Waits for the profile on a cold start: guessing
+     *  "not kids" would answer the first requests with adult lists. */
+    private suspend fun kids(): Boolean = profiles.activeProfile.filterNotNull().first().isKids
 
     /** id -> allowed verdict cache so search/similar filtering doesn't refetch certifications. */
     private val kidsSafeCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
@@ -95,15 +109,19 @@ class CatalogRepositoryImpl @Inject constructor(
         if (id <= 0) return false
         val key = "${type.name}:$id"
         kidsSafeCache[key]?.let { return it }
-        val certVerdict: Boolean? = when (type) {
-            MediaType.MOVIE -> runCatching {
-                api.movieReleaseDates(id).results.firstOrNull { it.country == "US" }
+        val certVerdict: Boolean? = try {
+            when (type) {
+                MediaType.MOVIE -> api.movieReleaseDates(id).results.firstOrNull { it.country == "US" }
                     ?.releaseDates?.firstNotNullOfOrNull { it.certification?.trim()?.takeIf(String::isNotEmpty) }
-            }.getOrNull()?.let { it.uppercase() in MOVIE_KID_CERTS }
-            MediaType.TV -> runCatching {
-                api.tvContentRatings(id).results.firstOrNull { it.country == "US" }
+                    ?.let { it.uppercase() in MOVIE_KID_CERTS }
+                MediaType.TV -> api.tvContentRatings(id).results.firstOrNull { it.country == "US" }
                     ?.rating?.trim()?.takeIf(String::isNotEmpty)
-            }.getOrNull()?.let { it.uppercase() in TV_KID_CERTS }
+                    ?.let { it.uppercase() in TV_KID_CERTS }
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            return false // Not an answer: hide it for now and ask again next time, never cache a guess.
         }
         // Rated -> trust the rating. Unrated/unknown -> keep only clearly kid-flavoured content, and
         // NEVER when an adult-leaning genre rides along: "Animation" alone is not kid-safe (the unrated
@@ -117,6 +135,12 @@ class CatalogRepositoryImpl @Inject constructor(
     }
 
     private companion object {
+        const val CACHE_ENTRIES = 150
+        const val CACHE_TTL_MS = 30L * 60 * 1000
+
+        /** TMDB refuses pages past this one, whatever total_pages says. */
+        const val MAX_TMDB_PAGE = 500
+
         /** US movie certs a kids profile may see (user spec: PG-13 and below). */
         val MOVIE_KID_CERTS = setOf("G", "PG", "PG-13")
 
@@ -145,9 +169,16 @@ class CatalogRepositoryImpl @Inject constructor(
         sortBy: String,
         page: Int,
         voteFloor: Int,
+        releasedBefore: String? = null,
+    ): List<MediaItem> = kidMoviePage(sortBy, page, voteFloor, releasedBefore = releasedBefore).items
+
+    private suspend fun kidMoviePage(
+        sortBy: String,
+        page: Int,
+        voteFloor: Int,
         genre: Int? = null,
         releasedBefore: String? = null,
-    ) = api.discover(
+    ): CatalogPage = api.discover(
         mediaType = "movie",
         withGenres = genre?.toString(),
         page = page,
@@ -156,7 +187,7 @@ class CatalogRepositoryImpl @Inject constructor(
         certificationLte = "PG-13",
         voteCountGte = voteFloor,
         releasedBefore = releasedBefore,
-    ).results.toDomain(MediaType.MOVIE).browsable()
+    ).toPage(MediaType.MOVIE)
 
     /** Kid-safe TV discover: TMDB can't rating-filter TV, so constrain to kid genres. A specific
      *  [genre] is ANDed with the kid OR-group ("35,10762|10751|16" = Comedy AND kid-flavoured). */
@@ -164,16 +195,28 @@ class CatalogRepositoryImpl @Inject constructor(
         sortBy: String,
         page: Int,
         voteFloor: Int,
+        airedBefore: String? = null,
+    ): List<MediaItem> = kidTvPage(sortBy, page, voteFloor, airedBefore = airedBefore).items
+
+    private suspend fun kidTvPage(
+        sortBy: String,
+        page: Int,
+        voteFloor: Int,
         genre: Int? = null,
         airedBefore: String? = null,
-    ) = api.discover(
+    ): CatalogPage = api.discover(
         mediaType = "tv",
         withGenres = genre?.let { "$it,$KID_TV_GENRES" } ?: KID_TV_GENRES,
         page = page,
         sortBy = sortBy,
         voteCountGte = voteFloor,
         airedBefore = airedBefore,
-    ).results.toDomain(MediaType.TV).browsable()
+    ).toPage(MediaType.TV)
+
+    private suspend fun PagedDto<MediaListItemDto>.toPage(type: MediaType) = CatalogPage(
+        items = results.toDomain(type).browsable(),
+        hasMore = page < totalPages.coerceAtMost(MAX_TMDB_PAGE),
+    )
 
     /** Alternate movie/TV so a mixed kids rail isn't all-movies-then-all-shows. */
     private fun interleave(a: List<MediaItem>, b: List<MediaItem>): List<MediaItem> = buildList {
@@ -207,7 +250,7 @@ class CatalogRepositoryImpl @Inject constructor(
     override suspend fun getTrending(mediaType: MediaType?, page: Int): DataResult<List<MediaItem>> =
         withContext(io) {
             result {
-                if (kids) {
+                if (kids()) {
                     // TMDB's trending endpoints can't be rating-filtered — build the kids equivalent
                     // from certification-capped / kid-genre discover, sorted by popularity.
                     when (mediaType) {
@@ -233,7 +276,7 @@ class CatalogRepositoryImpl @Inject constructor(
     override suspend fun getPopular(mediaType: MediaType, page: Int): DataResult<List<MediaItem>> =
         withContext(io) {
             result {
-                if (kids) when (mediaType) {
+                if (kids()) when (mediaType) {
                     MediaType.MOVIE -> kidMovies("popularity.desc", page, voteFloor = 100)
                     MediaType.TV -> kidTv("popularity.desc", page, voteFloor = 50)
                 } else {
@@ -245,7 +288,7 @@ class CatalogRepositoryImpl @Inject constructor(
     override suspend fun getTopRated(mediaType: MediaType, page: Int): DataResult<List<MediaItem>> =
         withContext(io) {
             result {
-                if (kids) when (mediaType) {
+                if (kids()) when (mediaType) {
                     MediaType.MOVIE -> kidMovies("vote_average.desc", page, voteFloor = 300)
                     MediaType.TV -> kidTv("vote_average.desc", page, voteFloor = 150)
                 } else {
@@ -257,7 +300,7 @@ class CatalogRepositoryImpl @Inject constructor(
     override suspend fun getNewAndUpcoming(mediaType: MediaType, page: Int): DataResult<List<MediaItem>> =
         withContext(io) {
             result {
-                if (kids) {
+                if (kids()) {
                     val today = com.slickstream.core.model.isoToday()
                     when (mediaType) {
                         MediaType.MOVIE -> kidMovies(
@@ -278,19 +321,21 @@ class CatalogRepositoryImpl @Inject constructor(
         }
 
     override suspend fun getByGenre(mediaType: MediaType, genreId: Int, page: Int): DataResult<List<MediaItem>> =
-        withContext(io) {
-            result {
-                if (kids) when (mediaType) {
-                    MediaType.MOVIE -> kidMovies("popularity.desc", page, voteFloor = 30, genre = genreId)
-                    MediaType.TV -> kidTv("popularity.desc", page, voteFloor = 15, genre = genreId)
-                } else {
-                    api.discover(
-                        mediaType = mediaType.path(),
-                        withGenres = genreId.toString(),
-                        page = page,
-                    ).results.toDomain(mediaType).browsable()
-                }
-            }
+        withContext(io) { result { genrePage(mediaType, genreId, page).items } }
+
+    override suspend fun getGenrePage(mediaType: MediaType, genreId: Int, page: Int): DataResult<CatalogPage> =
+        withContext(io) { result { genrePage(mediaType, genreId, page) } }
+
+    private suspend fun genrePage(mediaType: MediaType, genreId: Int, page: Int): CatalogPage =
+        if (kids()) when (mediaType) {
+            MediaType.MOVIE -> kidMoviePage("popularity.desc", page, voteFloor = 30, genre = genreId)
+            MediaType.TV -> kidTvPage("popularity.desc", page, voteFloor = 15, genre = genreId)
+        } else {
+            api.discover(
+                mediaType = mediaType.path(),
+                withGenres = genreId.toString(),
+                page = page,
+            ).toPage(mediaType)
         }
 
     override suspend fun getShelf(
@@ -298,7 +343,7 @@ class CatalogRepositoryImpl @Inject constructor(
         page: Int,
     ): DataResult<List<MediaItem>> = withContext(io) {
         result {
-            if (kids) return@result emptyList<MediaItem>()
+            if (kids()) return@result emptyList<MediaItem>()
             val type = shelf.mediaType
             val dto = when (shelf.source) {
                 com.slickstream.core.catalog.Shelf.Source.TRENDING_DAY ->
@@ -325,12 +370,12 @@ class CatalogRepositoryImpl @Inject constructor(
         withContext(io) {
             result {
                 val all = api.genres(mediaType.path()).genres.map { it.toDomain() }
-                if (kids) all.filter { it.id in KID_BROWSE_GENRES } else all
+                if (kids()) all.filter { it.id in KID_BROWSE_GENRES } else all
             }
         }
 
     override suspend fun getDetails(id: Int, mediaType: MediaType): DataResult<MediaDetails> =
-        withContext(io) {
+        detailsCache.get("${mediaType.name}:$id") {
             result {
                 when (mediaType) {
                     MediaType.MOVIE -> api.movieDetails(id).toDomain()
@@ -340,7 +385,7 @@ class CatalogRepositoryImpl @Inject constructor(
         }
 
     override suspend fun getEpisodes(tvId: Int, seasonNumber: Int): DataResult<List<Episode>> =
-        withContext(io) {
+        episodesCache.get("$tvId:$seasonNumber") {
             result {
                 api.season(tvId, seasonNumber).episodes
                     .sortedBy { it.episodeNumber }
@@ -352,7 +397,7 @@ class CatalogRepositoryImpl @Inject constructor(
         withContext(io) {
             result {
                 val dtos = api.similar(mediaType.path(), id).results
-                val safe = if (kids) dtos.filterKidsSafe(forcedType = mediaType) else dtos
+                val safe = if (kids()) dtos.filterKidsSafe(forcedType = mediaType) else dtos
                 safe.toDomain(mediaType).browsable()
             }
         }
@@ -365,7 +410,7 @@ class CatalogRepositoryImpl @Inject constructor(
                 val dtos = api.searchMulti(trimmed, page).results
                 // Kids quarantine: certification-check every hit (parallel + cached) so search can't
                 // surface R/TV-MA content on a kids profile. Unrated falls back to kid-genre only.
-                val safe = if (kids) dtos.filterKidsSafe(forcedType = null) else dtos
+                val safe = if (kids()) dtos.filterKidsSafe(forcedType = null) else dtos
                 // forcedType = null -> mapper keeps only movie/tv from the multi results.
                 safe.toDomain(forcedType = null).regionFiltered()
             }

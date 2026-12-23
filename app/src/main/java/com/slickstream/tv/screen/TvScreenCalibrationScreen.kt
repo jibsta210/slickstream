@@ -41,7 +41,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.slickstream.feature.settings.SettingsViewModel
 import com.slickstream.ui.theme.Brand
 import kotlin.math.roundToInt
@@ -57,16 +56,16 @@ fun TvScreenCalibrationScreen(
     onBack: () -> Unit,
     viewModel: SettingsViewModel = hiltViewModel(),
 ) {
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
     var scale by remember { mutableStateOf(1f) }
     var offX by remember { mutableStateOf(0f) }
     var offY by remember { mutableStateOf(0f) }
-    var initialized by remember { mutableStateOf(false) }
-    LaunchedEffect(settings) {
-        if (!initialized) {
-            scale = settings.screenScale; offX = settings.screenOffsetX; offY = settings.screenOffsetY
-            initialized = true
-        }
+    // The calibration on disk. Null until it is read; nothing may be changed or saved before then, or
+    // the defaults above would overwrite it.
+    var saved by remember { mutableStateOf<Triple<Float, Float, Float>?>(null) }
+    LaunchedEffect(Unit) {
+        val s = viewModel.savedSettings()
+        scale = s.screenScale; offX = s.screenOffsetX; offY = s.screenOffsetY
+        saved = Triple(scale, offX, offY)
     }
     var sel by remember { mutableStateOf(0) } // 0 size · 1 horizontal · 2 vertical · 3 reset · 4 done
     val focus = remember { FocusRequester() }
@@ -83,10 +82,13 @@ fun TvScreenCalibrationScreen(
     // when the user leaves the screen (Done or Back) — so adjustments stick without hammering DataStore.
     fun preview() = viewModel.setLiveCalibration(scale, offX, offY)
     fun finish() {
-        viewModel.commitScreenCalibration(scale, offX, offY)
+        if (saved != null && saved != Triple(scale, offX, offY)) {
+            viewModel.commitScreenCalibration(scale, offX, offY)
+        }
         onBack()
     }
     fun adjust(dir: Int) {
+        if (saved == null) return
         when (sel) {
             0 -> scale = (scale + dir * 0.005f).coerceIn(0.80f, 1.20f)
             // Horizontal/Vertical move ONE PIXEL per press — fine enough to perfectly centre against an
@@ -123,7 +125,7 @@ fun TvScreenCalibrationScreen(
                     Key.DirectionRight -> { if (sel <= 2) adjust(+1); true }
                     Key.DirectionCenter, Key.Enter -> {
                         when (sel) {
-                            3 -> { scale = 1f; offX = 0f; offY = 0f; preview() }
+                            3 -> if (saved != null) { scale = 1f; offX = 0f; offY = 0f; preview() }
                             4 -> finish()
                         }
                         true

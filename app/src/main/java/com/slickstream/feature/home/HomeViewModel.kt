@@ -2,12 +2,15 @@ package com.slickstream.feature.home
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.slickstream.core.catalog.RegionFilter
+import com.slickstream.core.catalog.Shelf
+import com.slickstream.core.catalog.ShelfLoader
+import com.slickstream.core.catalog.Shelves
 import com.slickstream.core.model.DataResult
 import com.slickstream.core.model.FavoriteItem
 import com.slickstream.core.model.MediaDetails
 import com.slickstream.core.model.MediaItem
 import com.slickstream.core.model.MediaType
-import com.slickstream.core.model.PlaybackProgress
 import com.slickstream.core.model.WatchHistoryItem
 import com.slickstream.core.model.hasAired
 import com.slickstream.core.model.isoToday
@@ -16,28 +19,39 @@ import com.slickstream.core.repository.LibraryRepository
 import com.slickstream.core.repository.ProfileRepository
 import com.slickstream.data.settings.SettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
 /**
@@ -66,6 +80,12 @@ data class HomeUiState(
     val isEmpty: Boolean get() = featured == null && rows.isEmpty()
 }
 
+/** Whose Home is on screen. Everything per-profile carries it, so nothing leaks across a switch. */
+private data class Owner(val profileId: String, val isKids: Boolean)
+
+private data class Owned<T>(val owner: Owner, val value: T)
+
+@OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class HomeViewModel @Inject constructor(
     private val catalogRepository: CatalogRepository,
@@ -75,10 +95,16 @@ class HomeViewModel @Inject constructor(
     downloadManager: com.slickstream.data.download.DownloadManager,
     private val sourceRepository: com.slickstream.core.repository.SourceRepository,
     private val sourceStatusStore: com.slickstream.data.source.SourceStatusStore,
+    private val snapshots: HomeSnapshotStore,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(HomeUiState())
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
+
+    private fun isOnScreen() = _uiState.subscriptionCount.value > 0
+
+    /** The hero and catalog rows; the library rails below are merged in to make [uiState]. */
+    private val page = BrowsePage(viewModelScope, ::isOnScreen)
 
     /** True when the user has at least one download — used to offer "View downloads" on the offline
      *  error screen, since the whole catalog UI is TMDB-gated and dead with no network. */
@@ -88,13 +114,33 @@ class HomeViewModel @Inject constructor(
             .distinctUntilChanged()
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
+    /** The active profile once it is really known — never the start-up placeholder. */
+    private val activeOwner: Flow<Owner> = profileRepository.activeProfile
+        .filterNotNull()
+        .map { Owner(it.id, it.isKids) }
+        .distinctUntilChanged()
+
+    /** The profile [page] belongs to. */
+    private val pageOwner = MutableStateFlow<Owner?>(null)
+
+    /** Opens once the first catalog load has ended: the rails' TMDB lookups must not queue ahead of it. */
+    private val catalogSettled = MutableStateFlow(false)
+
+    /** Limits the rails' TMDB lookups, which grow with the size of the library. */
+    private val railGate = Semaphore(3)
+
+    /** Today, moved on when Home comes back on screen on a later day. */
+    private val today = MutableStateFlow(Shelves.Date.today().epochDay)
+
     /**
-     * Live "Continue Watching" feed from the local library — every per-episode row is retained until
-     * [resolveContinueWatching] groups it by title. Keeping the rows matters after an auto-advance:
+     * The active profile's local history — every per-episode row is retained until
+     * [buildContinueWatching] groups it by title. Keeping the rows matters after an auto-advance:
      * an asynchronous final save for episode 1 can have a timestamp a few milliseconds newer than the
      * episode-2 start, but episode 2 is still the authoritative continuation point.
      */
-    private val rawHistory: Flow<List<WatchHistoryItem>> = libraryRepository.observeHistory()
+    private val history: SharedFlow<Owned<List<WatchHistoryItem>>> = activeOwner
+        .flatMapLatest { owner -> libraryRepository.observeHistory().map { Owned(owner, it) } }
+        .shareIn(viewModelScope, SharingStarted.Eagerly, replay = 1)
 
     /** (episode "up next" threshold, movie "similar bar" threshold) as 0..1 fractions — the SAME
      *  settings that drive the in-player next-episode / similar-titles cards, so the rail advances
@@ -108,47 +154,133 @@ class HomeViewModel @Inject constructor(
      *  only when an episode is added/removed or its FINISHED state flips — NOT on every position tick — so
      *  the new-episodes resolve (which fans out to the catalog) doesn't re-run every ~10s during playback. */
     private val watchedSignal: Flow<Set<String>> =
-        libraryRepository.observeHistory()
+        history
             .map { rows ->
-                rows.mapTo(HashSet()) {
+                rows.value.mapTo(HashSet()) {
                     "${it.media.id}:${it.progress.season}:${it.progress.episode}:${it.progress.isFinished}"
                 }
             }
             .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
 
     /**
-     * "New Episodes" rail: a favourite show you're CAUGHT UP on just got a fresh episode. Resolved from
-     * the active profile's favourites + TMDB's last_episode_to_air, re-run when favourites change or when
-     * an episode is finished/added (via [watchedSignal] — the actual progress is read per-show below).
+     * "New Episodes" rail: a favourite show you're CAUGHT UP on just got a fresh episode. Starts as last
+     * session's list, then is resolved from the profile's favourites + TMDB's last_episode_to_air. Re-run
+     * when favourites change, an episode is finished/added (via [watchedSignal]) or the day changes.
      */
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val newEpisodes: StateFlow<List<WatchHistoryItem>> =
-        combine(libraryRepository.observeFavorites(), watchedSignal) { favs, _ -> favs }
-            .mapLatest { favs -> resolveNewEpisodes(favs) }
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    private val newEpisodes = MutableStateFlow<Owned<List<WatchHistoryItem>>?>(null)
 
-    // (type, id) pairs, not bare ids — movie and TV ids overlap numerically, and an id-only set could
-    // hide an unrelated MOVIE from Continue Watching because a show with the same id dropped an episode.
-    private val newEpisodeIds: Flow<Set<Pair<MediaType, Int>>> =
-        newEpisodes.map { list -> list.mapTo(HashSet()) { it.media.mediaType to it.media.id } }
+    /** Finished episode -> the one after it. Kept across launches; null until read from disk. */
+    private val nextEpisodes = MutableStateFlow<Map<String, NextEpisode>?>(null)
 
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val continueWatching: StateFlow<List<WatchHistoryItem>> =
-        combine(rawHistory, endThresholds, newEpisodeIds) { rows, th, newIds -> Triple(rows, th, newIds) }
-            .mapLatest { (rows, th, newIds) ->
-                // A caught-up favourite with a fresh episode lives on the "New Episodes" rail, NOT here —
-                // exclude those show ids so the same title isn't shown twice.
-                resolveContinueWatching(rows, th.first, th.second)
-                    .filterNot { (it.media.mediaType to it.media.id) in newIds }
+    /** Needs only the local library and [nextEpisodes], so it never waits for TMDB. */
+    private val continueWatching: StateFlow<Owned<List<WatchHistoryItem>>?> =
+        combine(history, endThresholds, newEpisodes, nextEpisodes.filterNotNull()) { rows, th, fresh, next ->
+            // A caught-up favourite with a fresh episode lives on the "New Episodes" rail, NOT here —
+            // exclude those shows so the same title isn't shown twice. (type, id) pairs, not bare ids —
+            // movie and TV ids overlap numerically.
+            val onOtherRail = fresh?.takeIf { it.owner == rows.owner }?.value.orEmpty()
+                .mapTo(HashSet()) { it.media.mediaType to it.media.id }
+            Owned(
+                rows.owner,
+                buildContinueWatching(rows.value, th.first, th.second, next)
+                    .filterNot { (it.media.mediaType to it.media.id) in onOtherRail },
+            )
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** Bumped by retry so it rotates in different shelves and pages. */
+    private var refreshSalt = 0
+
+    /** The in-flight load. Each load() cancels the previous one, and everything a load starts is its
+     *  child, so a slow adult load can never finish on top of a kids profile. */
+    private var loadJob: Job? = null
+    private var heroProbeJob: Job? = null
+    private var saveJob: Job? = null
+
+    init {
+        combine(page.state, pageOwner, continueWatching, newEpisodes) { catalog, owner, watching, fresh ->
+            HomeUiState(
+                isLoading = catalog.isLoading,
+                isRefreshing = catalog.isRefreshing,
+                errorMessage = catalog.errorMessage,
+                featured = catalog.content.featured,
+                rows = catalog.content.rows,
+                continueWatching = watching?.takeIf { it.owner == owner }?.value.orEmpty(),
+                newEpisodes = fresh?.takeIf { it.owner == owner }?.value.orEmpty(),
+            )
+        }
+            .onEach { _uiState.value = it }
+            .launchIn(viewModelScope)
+
+        viewModelScope.launch { nextEpisodes.value = snapshots.readNextEpisodes() }
+        keepNextEpisodesResolved()
+        keepNewEpisodesResolved()
+
+        // Re-load Home whenever the active profile's identity OR kids-ness changes (a switch to a
+        // kids profile swaps in the family rows; switching back restores the defaults unchanged).
+        activeOwner
+            .onEach { owner ->
+                loadJob?.cancel()
+                heroProbeJob?.cancel()
+                saveJob?.cancel()
+                // Rows first, owner second: the old rows are gone before the new profile takes the page.
+                page.reset()
+                pageOwner.value = owner
+                load()
             }
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+            .launchIn(viewModelScope)
 
-    private suspend fun resolveNewEpisodes(favorites: List<FavoriteItem>): List<WatchHistoryItem> = coroutineScope {
+        // Back on screen (app reopened, TV woken): yesterday's "Trending Today" needs replacing.
+        _uiState.subscriptionCount
+            .map { it > 0 }
+            .distinctUntilChanged()
+            .filter { it }
+            .onEach { refreshIfNewDay() }
+            .launchIn(viewModelScope)
+    }
+
+    // --- Library rails ----------------------------------------------------------------------------
+
+    private fun keepNewEpisodesResolved() {
+        val favorites = activeOwner.flatMapLatest { owner ->
+            libraryRepository.observeFavorites().map { Owned(owner, it) }
+        }
+        viewModelScope.launch {
+            combine(favorites, watchedSignal, today) { favs, _, _ -> favs }.collectLatest { favs ->
+                catalogSettled.first { it }
+                val shown = newEpisodes.value?.takeIf { it.owner == favs.owner }?.value.orEmpty()
+                newEpisodes.value = Owned(favs.owner, resolveNewEpisodes(favs.value, shown))
+                saveSoon()
+            }
+        }
+    }
+
+    private suspend fun resolveNewEpisodes(
+        favorites: List<FavoriteItem>,
+        shown: List<WatchHistoryItem>,
+    ): List<WatchHistoryItem> = coroutineScope {
         val today = isoToday()
         val cutoff = isoDaysAgo(NEW_EPISODE_WINDOW_DAYS)
         favorites
             .filter { it.media.mediaType == MediaType.TV }
-            .map { fav -> async { runCatching { resolveNewEpisodeFor(fav.media, today, cutoff) }.getOrNull() } }
+            .map { fav ->
+                async {
+                    try {
+                        val details = railGate.withPermit {
+                            withTimeoutOrNull(RAIL_TIMEOUT_MS) { catalogRepository.getDetails(fav.media.id, MediaType.TV) }
+                        }?.getOrNull()
+                        // No answer (offline, timeout): keep what the rail already said about this show.
+                        if (details == null) shown.firstOrNull { it.media.id == fav.media.id }
+                        else newEpisodeFor(fav.media, details, today, cutoff)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+            }
             .awaitAll()
             .filterNotNull()
     }
@@ -159,8 +291,12 @@ class HomeViewModel @Inject constructor(
      * or it's the series premiere). No point flagging S3E8 to someone still on S1E1 — that's a backlog,
      * which Continue Watching already handles.
      */
-    private suspend fun resolveNewEpisodeFor(show: MediaItem, today: String, cutoff: String): WatchHistoryItem? {
-        val details = (catalogRepository.getDetails(show.id, MediaType.TV) as? DataResult.Success)?.data ?: return null
+    private suspend fun newEpisodeFor(
+        show: MediaItem,
+        details: MediaDetails,
+        today: String,
+        cutoff: String,
+    ): WatchHistoryItem? {
         val last = details.lastEpisodeToAir ?: return null
         val air = last.airDate ?: return null
         if (air > today || air < cutoff) return null                         // not aired yet, or too old to be "new"
@@ -171,15 +307,7 @@ class HomeViewModel @Inject constructor(
         val pred = predecessorEpisode(details, ls, le)
         val caughtUp = pred == null ||
             libraryRepository.getProgress(show.id, MediaType.TV, pred.first, pred.second)?.isFinished == true
-        if (!caughtUp) return null
-        return WatchHistoryItem(
-            media = show,
-            progress = PlaybackProgress(
-                mediaId = show.id, mediaType = MediaType.TV,
-                season = ls, episode = le,
-                positionMs = 0L, durationMs = 0L, updatedAt = 0L,
-            ),
-        )
+        return if (caughtUp) newEpisodeItem(show, ls, le) else null
     }
 
     /** The episode immediately before [season]/[episode]: same-season -1, else the last episode of the
@@ -197,48 +325,60 @@ class HomeViewModel @Inject constructor(
         return java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(cal.time)
     }
 
-    /**
-     * Turn raw history into the Continue-Watching rail:
-     *  - below the threshold → resume the SAME episode/movie in place;
-     *  - a TV episode at/over the up-next threshold → roll forward to the NEXT AIRED episode (fresh, 0%),
-     *    or DROP the show entirely when there is no next aired episode (you finished it / are caught up) —
-     *    so the rail never offers a non-existent episode;
-     *  - a movie at/over the movie threshold → drop (genuinely done).
-     */
-    private suspend fun resolveContinueWatching(
-        rows: List<WatchHistoryItem>,
-        tvThreshold: Float,
-        movieThreshold: Float,
-    ): List<WatchHistoryItem> = coroutineScope {
-        // Room supplies newest rows first; groupBy preserves the first-seen key order, so the final
-        // title list remains most-recent-first while retaining every episode for causal recovery.
-        rows.groupBy { it.media.id to it.media.mediaType }.values.map { titleRows ->
-            async {
-                val h = selectContinueWatchingRow(titleRows) ?: return@async null
-                when (h.media.mediaType) {
-                    MediaType.MOVIE -> if (h.progress.percent >= movieThreshold) null else h
-                    MediaType.TV -> resolveShowRow(h, tvThreshold)
-                    else -> h
+    /** Look up what follows each finished episode on the rail, once, and remember it. Playback saves a
+     *  position every 10s; those never get here because the set of finished episodes hasn't changed. */
+    private fun keepNextEpisodesResolved() {
+        viewModelScope.launch {
+            combine(history, endThresholds) { rows, th -> finishedEpisodes(rows.value, th.first) }
+                .distinctUntilChanged()
+                .flowOn(Dispatchers.Default)
+                .collectLatest { finished ->
+                    catalogSettled.first { it }
+                    while (true) {
+                        val allAnswered = resolveNextEpisodes(finished)
+                        // Retry failures soon; otherwise look again later for newly aired episodes.
+                        delay(if (allAnswered) NEXT_RECHECK_MS else NEXT_RETRY_MS)
+                    }
                 }
-            }
-        }.awaitAll().filterNotNull()
+        }
     }
 
-    private suspend fun resolveShowRow(h: WatchHistoryItem, threshold: Float): WatchHistoryItem? {
-        if (h.progress.percent < threshold) return h          // still watching this episode
-        val s = h.progress.season ?: return h
-        val e = h.progress.episode ?: return h
-        // Past the threshold: advance to the next AIRED episode, or drop if there isn't one. A catalog
-        // hiccup must NOT silently drop the show, so fall back to keeping it as-is.
-        val next = try {
-            nextAiredEpisode(h.media.id, s, e)
-        } catch (t: Throwable) {
-            return h
+    /** False when a lookup failed. Answers land together, so the rail changes once and not per show. */
+    private suspend fun resolveNextEpisodes(finished: Set<EpisodeRef>): Boolean {
+        val known = nextEpisodes.filterNotNull().first()
+        val now = System.currentTimeMillis()
+        val due = finished.filter { known[it.key]?.isStale(now) ?: true }
+        if (due.isEmpty()) return true
+        val answers = ConcurrentHashMap<String, NextEpisode>()
+        try {
+            coroutineScope {
+                due.forEach { ref ->
+                    launch {
+                        railGate.withPermit {
+                            withTimeoutOrNull(RAIL_TIMEOUT_MS) {
+                                try {
+                                    val next = nextAiredEpisode(ref.showId, ref.season, ref.episode)
+                                    answers[ref.key] = NextEpisode(next?.first, next?.second, now)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    // No answer: the rail keeps showing the stored row.
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            // Also when interrupted (an episode just finished): what was learned still counts.
+            if (answers.isNotEmpty()) nextEpisodes.value = nextEpisodes.value.orEmpty() + answers
         }
-        next ?: return null                                   // no next aired episode -> off the rail
-        return h.copy(
-            progress = h.progress.copy(season = next.first, episode = next.second, positionMs = 0L),
-        )
+        val newest = nextEpisodes.value.orEmpty().entries
+            .sortedByDescending { it.value.resolvedAt }
+            .take(NEXT_MAX_SAVED)
+            .associate { it.key to it.value }
+        snapshots.writeNextEpisodes(newest)
+        return answers.size == due.size
     }
 
     /**
@@ -250,8 +390,7 @@ class HomeViewModel @Inject constructor(
         val today = isoToday()
         // Catalog ERRORS must THROW, never collapse to null: null means "no next episode exists" and
         // drops the show from the rail, so an offline device / TMDB hiccup was silently emptying
-        // Continue Watching (the try/catch in resolveShowRow existed for this but was dead code —
-        // DataResult.Error never throws on its own).
+        // Continue Watching.
         val curEps = catalogRepository.getEpisodes(showId, curSeason).successOrThrow()
         curEps.firstOrNull { it.episodeNumber == curEpisode + 1 }?.let { next ->
             return if (next.hasAired(today)) curSeason to next.episodeNumber else null
@@ -269,172 +408,137 @@ class HomeViewModel @Inject constructor(
         is DataResult.Error -> throw IllegalStateException(message)
     }
 
-    /** Whether the active profile is a kids profile — branches Home between default and kid rows. */
-    private var kidsMode: Boolean = false
-    /** Bumped by pull-to-refresh so a refresh rotates in different shelves and pages. */
-    private var refreshSalt = 0
+    // --- Catalog rows -----------------------------------------------------------------------------
 
-    /** The in-flight load. Each load() cancels the previous one: publish() is last-writer-wins, so a
-     *  slow default load finishing AFTER a kids-profile switch would otherwise put adult rows on the
-     *  kids profile (profile startup routinely emits null -> profile, making two loads back-to-back). */
-    private var loadJob: Job? = null
-
-    init {
-        // Keep the continue-watching + new-episodes rows in sync with the library + settings at all times
-        // (atomic update so the two collectors can't clobber each other's slice of the state).
-        continueWatching
-            .onEach { items -> _uiState.update { it.copy(continueWatching = items) } }
-            .launchIn(viewModelScope)
-        newEpisodes
-            .onEach { items -> _uiState.update { it.copy(newEpisodes = items) } }
-            .launchIn(viewModelScope)
-
-        // Re-load Home whenever the active profile's identity OR kids-ness changes (a switch to a
-        // kids profile swaps in the family rows; switching back restores the defaults unchanged).
-        profileRepository.activeProfile
-            .map { it?.id to (it?.isKids ?: false) }
-            .distinctUntilChanged()
-            .onEach { (_, isKids) ->
-                kidsMode = isKids
-                load()
-            }
-            .launchIn(viewModelScope)
-    }
-
-    /** Pull-to-refresh / retry entry point. */
+    /** Retry entry point. */
     fun refresh() = load(isRefresh = true)
 
-    private fun load(isRefresh: Boolean = false) {
-        loadJob?.cancel()
-        loadJob = if (kidsMode) loadKids(isRefresh) else loadDefault(isRefresh)
+    /** D-pad focus entered or left the page (TV). New rows wait for it to leave. */
+    fun onContentFocusChanged(focused: Boolean) = page.onFocusChanged(focused)
+
+    /** Reload when the rows on screen are from an earlier day, or never loaded this session. */
+    private fun refreshIfNewDay() {
+        val day = Shelves.Date.today().epochDay
+        today.value = day
+        if (pageOwner.value == null || loadJob?.isActive == true || page.loadedDay == day) return
+        load()
     }
 
-    private fun loadDefault(isRefresh: Boolean): Job =
-        viewModelScope.launch {
-            _uiState.value = _uiState.value.copy(
-                isLoading = !isRefresh,
-                isRefreshing = isRefresh,
-                errorMessage = null,
-            )
+    private fun load(isRefresh: Boolean = false) {
+        val owner = pageOwner.value ?: return // the profile collector loads as soon as it is known
+        loadJob?.cancel()
+        heroProbeJob?.cancel()
+        if (isRefresh) refreshSalt++
+        loadJob = viewModelScope.launch {
+            page.begin(isRefresh)
+            if (page.latest.rows.isEmpty()) restoreSnapshot(owner)
 
-            // Distinct, rotating shelves (core/catalog/Shelves): what's new on top, a different mix of
-            // networks / eras / languages each day, de-duplicated so a title shows up once.
-            if (isRefresh) refreshSalt++
-            val today = com.slickstream.core.catalog.Shelves.Date.today()
-            val plan = com.slickstream.core.catalog.Shelves.home(today, refreshSalt)
-            val personalizedDef = viewModelScope.async { runCatching { buildPersonalizedRow() }.getOrNull() }
-            val personalized = personalizedDef.await()
-            val loaded = com.slickstream.core.catalog.ShelfLoader.load(
-                catalogRepository, plan, today, refreshSalt,
-                alreadyShown = personalized?.items.orEmpty().mapTo(HashSet(), com.slickstream.core.catalog.Shelves::key),
+            val day = Shelves.Date.today()
+            val loaded = ShelfLoader.load(
+                parts = if (owner.isKids) kidsParts() else defaultParts(day),
+                // The four kids lists overlap by design and stay complete.
+                dedupe = !owner.isKids,
+                onProgress = { if (isCurrent(owner)) page.progress(pageOf(it.toRows())) },
             )
-
-            val rows = buildList {
-                // Right after Continue Watching (rendered separately) — the prime slot.
-                personalized?.let { add(it) }
-                loaded.rows.forEach { (shelf, items) -> add(MediaRowUi(shelf.title, items)) }
+            if (!isCurrent(owner)) return@launch
+            page.finish(pageOf(loaded.toRows()), loaded.firstError, day.epochDay)
+            catalogSettled.value = true
+            if (page.loadedDay == day.epochDay) {
+                saveSoon()
+                probeHeroCandidates()
             }
-
-            // Featured hero = the top of "Trending Today" (what's new right now) with a backdrop.
-            val heroPool = loaded.rows.firstOrNull { it.first.id == "trending-day" }?.second
-                ?: rows.firstOrNull()?.items.orEmpty()
-            val featured = heroPool.firstOrNull { !it.backdropUrl.isNullOrBlank() } ?: heroPool.firstOrNull()
-
-            publish(rows, featured, loaded.firstError, isRefresh)
         }
+    }
 
-    /**
-     * Kid-focused Home: family/animation movie + kids/family TV rows from the genre discover
-     * endpoint (which already sends include_adult=false). The hero comes from the first non-empty
-     * kid row so the banner is also family-safe.
-     */
-    private fun loadKids(isRefresh: Boolean): Job =
-        viewModelScope.launch {
-            _uiState.value = _uiState.value.copy(
-                isLoading = !isRefresh,
-                isRefreshing = isRefresh,
-                errorMessage = null,
-            )
+    /** The repository answers for the profile active at that moment, so rows fetched for [owner] only
+     *  count while that profile is still the active one. */
+    private fun isCurrent(owner: Owner): Boolean =
+        profileRepository.activeProfile.value?.let { it.id == owner.profileId && it.isKids == owner.isKids } == true
 
-            val familyMoviesDef = asyncCatalog { catalogRepository.getByGenre(MediaType.MOVIE, GENRE_FAMILY) }
-            val animationDef = asyncCatalog { catalogRepository.getByGenre(MediaType.MOVIE, GENRE_ANIMATION) }
-            val kidsTvDef = asyncCatalog { catalogRepository.getByGenre(MediaType.TV, GENRE_TV_KIDS) }
-            val familyTvDef = asyncCatalog { catalogRepository.getByGenre(MediaType.TV, GENRE_FAMILY) }
+    private fun ShelfLoader.Result.toRows(): List<MediaRowUi> =
+        rows.map { (shelf, items) -> MediaRowUi(shelf.title, items) }
 
-            val familyMovies = familyMoviesDef.await()
-            val animation = animationDef.await()
-            val kidsTv = kidsTvDef.await()
-            val familyTv = familyTvDef.await()
+    /** Last session's Home, shown at once while the network load runs behind it. */
+    private suspend fun restoreSnapshot(owner: Owner) {
+        val saved = snapshots.read(owner.profileId, owner.isKids) ?: return
+        val hideIndian = settingsRepository.settings.first().hideIndianContent
+        val stillNew = saved.newEpisodes.filter {
+            libraryRepository.getProgress(it.media.id, MediaType.TV, it.progress.season, it.progress.episode) == null
+        }
+        if (newEpisodes.value?.owner != owner) newEpisodes.value = Owned(owner, stillNew)
+        // Appear together with Continue Watching, which would otherwise push the rows down a moment later.
+        withTimeoutOrNull(RAIL_WAIT_MS) { continueWatching.first { it?.owner == owner } }
+        if (!isCurrent(owner)) return
+        page.restore(saved.content.keeping { items -> items.browsable(hideIndian) })
+    }
 
-            val rows = buildList {
-                familyMovies.itemsOrEmpty().let { if (it.isNotEmpty()) add(MediaRowUi("Family Movies", it)) }
-                animation.itemsOrEmpty().let { if (it.isNotEmpty()) add(MediaRowUi("Animation", it)) }
-                kidsTv.itemsOrEmpty().let { if (it.isNotEmpty()) add(MediaRowUi("Kids TV", it)) }
-                familyTv.itemsOrEmpty().let { if (it.isNotEmpty()) add(MediaRowUi("Family Shows", it)) }
+    private fun List<MediaItem>.browsable(hideIndian: Boolean): List<MediaItem> =
+        sourceStatusStore.filterBrowsable(this).let { if (hideIndian) it.filterNot(RegionFilter::isIndian) else it }
+
+    /** Distinct, rotating shelves (core/catalog/Shelves): what's new on top, a different mix of
+     *  networks / eras / languages each day, de-duplicated so a title shows up once. */
+    private fun defaultParts(day: Shelves.Date): List<suspend () -> ShelfLoader.Loaded?> {
+        val gate = ShelfLoader.newGate()
+        val salt = refreshSalt
+        return buildList<suspend () -> ShelfLoader.Loaded?> {
+            Shelves.home(day, salt).forEachIndexed { i, shelf ->
+                add { ShelfLoader.fetch(catalogRepository, shelf, day, salt, gate) }
+                // Second row, so the hero and Trending never wait for it.
+                if (i == 0) add { personalizedRow(gate) }
             }
-
-            // Hero from a kid row — prefer one with a backdrop, across all kid rows.
-            val featured = rows.asSequence().flatMap { it.items.asSequence() }
-                .firstOrNull { !it.backdropUrl.isNullOrBlank() }
-                ?: rows.firstOrNull()?.items?.firstOrNull()
-
-            publish(rows, featured, firstError(familyMovies, animation, kidsTv, familyTv), isRefresh)
         }
+    }
+
+    /** Kid-focused Home: family/animation movie + kids/family TV rows from the genre discover endpoint
+     *  (which the repository caps by rating). The hero comes from these rows too. */
+    private fun kidsParts(): List<suspend () -> ShelfLoader.Loaded?> {
+        val gate = ShelfLoader.newGate()
+        return listOf(
+            Triple("Family Movies", MediaType.MOVIE, GENRE_FAMILY),
+            Triple("Animation", MediaType.MOVIE, GENRE_ANIMATION),
+            Triple("Kids TV", MediaType.TV, GENRE_TV_KIDS),
+            Triple("Family Shows", MediaType.TV, GENRE_FAMILY),
+        ).map { (title, type, genre) ->
+            suspend { genreRow(gate, title, type, genre) }
+        }
+    }
+
+    private suspend fun genreRow(gate: Semaphore, title: String, type: MediaType, genre: Int): ShelfLoader.Loaded {
+        val result = ShelfLoader.limited(gate) { catalogRepository.getByGenre(type, genre) }
+        return ShelfLoader.Loaded(
+            shelf = Shelf("row-${type.name}-$genre", title, Shelf.Source.DISCOVER, type),
+            items = result.getOrNull().orEmpty(),
+            error = (result as? DataResult.Error)?.message,
+        )
+    }
 
     /**
      * "Because You Watched" — a personalized rail from the ACTIVE profile's own history + favourites.
      * Take the dominant media type, the most-watched genre WITHIN that type (so movie/TV genre ids never
-     * cross), fetch that genre, drop anything already seen, and only surface it when there's real signal
-     * (>=4 fresh titles). Re-computed on every load() (i.e. on profile switch). Null = not enough yet.
+     * cross), fetch that genre and drop anything already seen. Null = not enough to go on yet.
      */
-    private suspend fun buildPersonalizedRow(): MediaRowUi? {
-        val history = runCatching { libraryRepository.observeHistory().first() }.getOrDefault(emptyList())
-        val favs = runCatching { libraryRepository.observeFavorites().first() }.getOrDefault(emptyList())
-        val watched = history.map { it.media } + favs.map { it.media }
-        if (watched.isEmpty()) return null
-        val type = watched.groupingBy { it.mediaType }.eachCount().maxByOrNull { it.value }?.key ?: return null
+    private suspend fun personalizedRow(gate: Semaphore): ShelfLoader.Loaded? = withContext(Dispatchers.Default) {
+        val watched = try {
+            libraryRepository.observeHistory().first().map { it.media } +
+                libraryRepository.observeFavorites().first().map { it.media }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return@withContext null
+        }
+        val type = watched.groupingBy { it.mediaType }.eachCount().maxByOrNull { it.value }?.key
+            ?: return@withContext null
         val topGenre = watched.asSequence()
             .filter { it.mediaType == type }
             .flatMap { it.genreIds.asSequence() }
             .groupingBy { it }.eachCount()
-            .maxByOrNull { it.value }?.key ?: return null
-        val items = (catalogRepository.getByGenre(type, topGenre) as? DataResult.Success)?.data ?: return null
-        // Only ids of the SAME type count as "seen" — the genre results are single-type, and a mixed
-        // id set wrongly excluded fresh titles that merely shared an id with a watched item of the
-        // other type (enough of those pushes fresh below 4 and suppresses the whole rail).
+            .maxByOrNull { it.value }?.key ?: return@withContext null
+        val row = genreRow(gate, GENRE_NAMES[topGenre]?.let { "More $it" } ?: "Because You Watched", type, topGenre)
+        // Only ids of the SAME type count as "seen" — the genre results are single-type, and movie and
+        // TV ids overlap numerically.
         val seen = watched.asSequence().filter { it.mediaType == type }.mapTo(HashSet()) { it.id }
-        val fresh = items.filterNot { it.id in seen }
-        if (fresh.size < 4) return null
-        val title = GENRE_NAMES[topGenre]?.let { "More $it" } ?: "Because You Watched"
-        return MediaRowUi(title, fresh)
-    }
-
-    /** Commit a freshly loaded set of rows (or an error when nothing loaded) to the UI state. */
-    private fun publish(
-        rows: List<MediaRowUi>,
-        featured: MediaItem?,
-        error: String?,
-        isRefresh: Boolean,
-    ) {
-        if (rows.isEmpty()) {
-            _uiState.value = _uiState.value.copy(
-                isLoading = false,
-                isRefreshing = false,
-                featured = null,
-                rows = emptyList(),
-                errorMessage = error
-                    ?: "Couldn't load content. Check your connection and try again.",
-            )
-        } else {
-            _uiState.value = _uiState.value.copy(
-                isLoading = false,
-                isRefreshing = false,
-                errorMessage = null,
-                featured = featured,
-                rows = rows,
-            )
-            probeHeroCandidates()
-        }
+        // An optional extra: its failure is not the page's failure.
+        ShelfLoader.Loaded(row.shelf, row.items.filterNot { it.id in seen })
     }
 
     /** Verify the HERO candidates actually have something to play — an unreleased film can trend at #1
@@ -443,50 +547,48 @@ class HomeViewModel @Inject constructor(
      *  in [sourceStatusStore] (resolve() records them itself), so every FUTURE list filters them at the
      *  repository with zero latency; any title confirmed empty NOW is stripped from the live state so
      *  the hero corrects within seconds instead of on the next visit. */
-    private var heroProbeJob: Job? = null
     private fun probeHeroCandidates() {
-        heroProbeJob?.cancel()
         heroProbeJob = viewModelScope.launch {
-            val state = _uiState.value
-            val candidates = (listOfNotNull(state.featured) + state.rows.firstOrNull()?.items?.take(4).orEmpty())
-                .distinctBy { "${it.mediaType.name}:${it.id}" }
+            val content = page.latest
+            val candidates = (listOfNotNull(content.featured) + content.rows.firstOrNull()?.items?.take(4).orEmpty())
+                .distinctBy(Shelves::key)
                 .filter { sourceStatusStore.shouldProbe(it.id, it.mediaType) }
             if (candidates.isEmpty()) return@launch
             val gate = Semaphore(2)
-            candidates.map { item ->
-                viewModelScope.async {
-                    gate.withPermit {
-                        runCatching {
-                            val d = (catalogRepository.getDetails(item.id, item.mediaType) as? DataResult.Success)
-                                ?.data ?: return@withPermit
-                            val season = if (item.mediaType == MediaType.TV) 1 else null
-                            // resolve() piggybacks the availability verdict into the store on success.
-                            sourceRepository.resolve(d, season, season)
-                        }
-                    }
-                }
-            }.awaitAll()
+            coroutineScope {
+                candidates.forEach { item -> launch { gate.withPermit { probe(item) } } }
+            }
             // Strip anything now KNOWN empty from the live rows + hero (visible correction).
-            val cleaned = _uiState.value.rows
-                .map { row -> row.copy(items = sourceStatusStore.filterBrowsable(row.items)) }
-                .filter { it.items.isNotEmpty() }
-            val fea = _uiState.value.featured
-                ?.takeUnless { sourceStatusStore.isKnownEmpty(it.id, it.mediaType) }
-                ?: cleaned.asSequence().flatMap { it.items.asSequence() }
-                    .firstOrNull { !it.backdropUrl.isNullOrBlank() }
-            _uiState.update { it.copy(rows = cleaned, featured = fea) }
+            page.filterItems(sourceStatusStore::filterBrowsable)
+            saveSoon()
         }
     }
 
-    private fun asyncCatalog(
-        block: suspend () -> DataResult<List<MediaItem>>,
-    ): Deferred<DataResult<List<MediaItem>>> = viewModelScope.async { block() }
+    private suspend fun probe(item: MediaItem) {
+        try {
+            val details = catalogRepository.getDetails(item.id, item.mediaType).getOrNull() ?: return
+            val first = if (item.mediaType == MediaType.TV) 1 else null
+            // resolve() piggybacks the availability verdict into the store on success.
+            sourceRepository.resolve(details, first, first)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Unknown stays unknown; the title is simply left on the page.
+        }
+    }
 
-    private fun DataResult<List<MediaItem>>.itemsOrEmpty(): List<MediaItem> =
-        (this as? DataResult.Success)?.data ?: emptyList()
-
-    private fun firstError(vararg results: DataResult<List<MediaItem>>): String? =
-        results.filterIsInstance<DataResult.Error>().firstOrNull()?.message
+    /** Remember this Home for the next launch. Waits a little so a burst of changes is one write. */
+    private fun saveSoon() {
+        saveJob?.cancel()
+        saveJob = viewModelScope.launch {
+            delay(SAVE_DELAY_MS)
+            val owner = pageOwner.value ?: return@launch
+            val content = page.latest
+            if (content.rows.isEmpty()) return@launch
+            val fresh = newEpisodes.value?.takeIf { it.owner == owner }?.value.orEmpty()
+            snapshots.write(owner.profileId, owner.isKids, HomeSnapshot(content, fresh))
+        }
+    }
 
     private companion object {
         // TMDB genre ids used to build the kids Home.
@@ -496,6 +598,13 @@ class HomeViewModel @Inject constructor(
 
         /** How recently a favourite's latest episode must have aired to count as a "new" drop. */
         const val NEW_EPISODE_WINDOW_DAYS = 21
+
+        const val RAIL_TIMEOUT_MS = 10_000L
+        const val RAIL_WAIT_MS = 500L
+        const val SAVE_DELAY_MS = 1_500L
+        const val NEXT_RETRY_MS = 2L * 60 * 1000
+        const val NEXT_RECHECK_MS = 60L * 60 * 1000
+        const val NEXT_MAX_SAVED = 400
 
         /** TMDB genre id -> display name, for the "More <genre>" personalized rail title. Covers both
          *  movie and TV genre id spaces (they overlap but differ for a few). */

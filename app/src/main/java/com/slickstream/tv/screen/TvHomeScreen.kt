@@ -23,9 +23,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -57,15 +56,35 @@ import com.slickstream.feature.home.HomeUiState
 import com.slickstream.feature.home.HomeViewModel
 import com.slickstream.feature.home.MediaRowUi
 import com.slickstream.tv.components.ConsumeOnResume
+import com.slickstream.tv.components.TvFocusAnchor
 import com.slickstream.tv.components.TvFocusTicket
 import com.slickstream.tv.components.TvMediaRow
 import com.slickstream.tv.components.rememberTvFocusTicket
+import com.slickstream.tv.components.tvFocusAnchor
 import com.slickstream.ui.components.RatingBadge
 import com.slickstream.ui.theme.Brand
 
 /** Row identities for the focus re-entry ticket — must be stable across a Details round trip. */
 private const val ROW_NEW_EPISODES = "New Episodes"
 private const val ROW_CONTINUE = "Continue Watching"
+private const val ROW_HERO = "@hero"
+private const val HERO_PLAY = "play"
+private const val HERO_DETAILS = "details"
+
+/**
+ * Titles the hero rotates through: the trending row (or the first row where there is none, as on a kids
+ * profile), else just the featured title.
+ */
+internal fun heroItems(rows: List<MediaRowUi>, featured: MediaItem?): List<MediaItem> =
+    (rows.firstOrNull { it.title.startsWith("Trending") } ?: rows.firstOrNull())
+        ?.items
+        ?.filter { !it.backdropUrl.isNullOrBlank() }
+        // 4, not 8: hero bitmaps are the biggest images in the app, and 8 of them cycling
+        // through the low-RAM box's small memory cache evicted the row posters (and each
+        // other) — posters re-decoded every time you scrolled back up.
+        ?.take(4)
+        .orEmpty()
+        .ifEmpty { listOfNotNull(featured) }
 
 /**
  * Android TV Home / Browse. A cinematic featured [Carousel] across the top (big backdrop with
@@ -100,7 +119,7 @@ fun TvHomeScreen(
             onPlayClick = onPlayClick,
             onResume = onResume,
             focusTicket = focusTicket,
-            modifier = modifier,
+            modifier = modifier.onFocusChanged { viewModel.onContentFocusChanged(it.hasFocus) },
         )
     }
 }
@@ -118,13 +137,7 @@ private fun HomeContent(
     // Memoize derived collections so they aren't rebuilt (new List/Map allocations) on every
     // recomposition — that was breaking skipping of the rows below and driving TV jank.
     val carouselItems: List<MediaItem> = remember(state.rows, state.featured) {
-        state.rows.firstOrNull { it.title == "Trending" }?.items
-            ?.filter { !it.backdropUrl.isNullOrBlank() }
-            // 4, not 8: hero bitmaps are the biggest images in the app, and 8 of them cycling
-            // through the low-RAM box's small memory cache evicted the row posters (and each
-            // other) — posters re-decoded every time you scrolled back up.
-            ?.take(4)
-            ?: listOfNotNull(state.featured)
+        heroItems(state.rows, state.featured)
     }
     // continueWatching is already RESOLVED in HomeViewModel (a finished episode points at the next aired
     // one at 0%; a finished/last episode is gone), so read progress directly — the tile, its bar, and the
@@ -184,25 +197,30 @@ private fun HomeContent(
         { item -> focusTicket.record(ROW_CONTINUE, item); onContinueClick(item) }
     }
 
-    // The hero Play button keeps a focus requester so D-pad RIGHT from the nav rail lands on it, but we
-    // DON'T auto-focus it on entry any more: on app launch the nav rail owns focus (so it's clear you're
-    // in the menu — see TvApp), and grabbing the hero here stole that focus and made a RIGHT press scroll
-    // the carousel instead of moving through the menu.
-    val heroPlayFocus = remember { FocusRequester() }
+    // A show already on one of the resume rows plays the episode that row shows.
+    val onHeroPlay: (MediaItem) -> Unit = remember(historyByMediaId, newEpisodeById, onResume, onPlayClick) {
+        { item ->
+            val key = item.mediaType to item.id
+            val saved = historyByMediaId[key] ?: newEpisodeById[key]
+            if (item.mediaType == MediaType.TV && saved != null) onResume(saved) else onPlayClick(item)
+        }
+    }
 
+    // The hero is NOT auto-focused on a fresh entry: on app launch the nav rail owns focus (so it's clear
+    // you're in the menu — see TvApp), and grabbing the hero here stole that focus and made a RIGHT press
+    // scroll the carousel instead of moving through the menu. It only takes focus back on a return.
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(26.dp),
-        // Outer top trimmed — the screen-wide overscan inset in TvApp supplies the safe margin.
         contentPadding = PaddingValues(top = 4.dp, bottom = 48.dp),
     ) {
         if (carouselItems.isNotEmpty()) {
             item(key = "featured-carousel") {
                 FeaturedCarousel(
                     items = carouselItems,
-                    onPlay = onPlayClick,
+                    onPlay = onHeroPlay,
                     onDetails = onMediaClick,
-                    playFocus = heroPlayFocus,
+                    focusTicket = focusTicket,
                 )
             }
         }
@@ -301,9 +319,15 @@ internal fun FeaturedCarousel(
     items: List<MediaItem>,
     onPlay: (MediaItem) -> Unit,
     onDetails: (MediaItem) -> Unit,
-    playFocus: FocusRequester? = null,
+    focusTicket: TvFocusTicket,
     carouselState: CarouselState = rememberCarouselState(),
 ) {
+    // Back from something opened off the hero: focus the same button again. The slide is restored by
+    // CarouselState, which is saveable.
+    val pendingButton = focusTicket.pendingItemFor(ROW_HERO)
+    LaunchedEffect(Unit) {
+        if (pendingButton.isNotEmpty() && focusTicket.claim()) focusTicket.anchor.requestUntilFocused()
+    }
     Carousel(
         itemCount = items.size,
         carouselState = carouselState,
@@ -327,7 +351,19 @@ internal fun FeaturedCarousel(
         },
     ) { index ->
         val item = items[index]
-        FeaturedSlide(item = item, onPlay = onPlay, onDetails = onDetails, playFocus = playFocus)
+        FeaturedSlide(
+            item = item,
+            onPlay = {
+                focusTicket.record(ROW_HERO, HERO_PLAY)
+                onPlay(it)
+            },
+            onDetails = {
+                focusTicket.record(ROW_HERO, HERO_DETAILS)
+                onDetails(it)
+            },
+            playAnchor = focusTicket.anchor.takeIf { pendingButton == HERO_PLAY },
+            detailsAnchor = focusTicket.anchor.takeIf { pendingButton == HERO_DETAILS },
+        )
     }
 }
 
@@ -336,7 +372,8 @@ private fun FeaturedSlide(
     item: MediaItem,
     onPlay: (MediaItem) -> Unit,
     onDetails: (MediaItem) -> Unit,
-    playFocus: FocusRequester? = null,
+    playAnchor: TvFocusAnchor?,
+    detailsAnchor: TvFocusAnchor?,
 ) {
     Box(
         modifier = Modifier
@@ -352,6 +389,7 @@ private fun FeaturedSlide(
                 .data(item.backdropUrl ?: item.posterUrl)
                 .size(960, 540)
                 .scale(Scale.FILL)
+                .crossfade(false) // the carousel already fades between slides
                 .build()
         }
         AsyncImage(
@@ -425,13 +463,14 @@ private fun FeaturedSlide(
                     label = "Play",
                     primary = true,
                     onClick = { onPlay(item) },
-                    modifier = if (playFocus != null) Modifier.focusRequester(playFocus) else Modifier,
+                    modifier = Modifier.tvFocusAnchor(playAnchor),
                 )
                 HeroActionButton(
                     icon = Icons.Rounded.Info,
                     label = "Details",
                     primary = false,
                     onClick = { onDetails(item) },
+                    modifier = Modifier.tvFocusAnchor(detailsAnchor),
                 )
             }
         }

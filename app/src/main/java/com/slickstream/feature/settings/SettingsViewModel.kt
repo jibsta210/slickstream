@@ -15,6 +15,7 @@ import com.slickstream.data.settings.SubtitleStyle
 import com.slickstream.data.settings.UiDensity
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -114,5 +115,11 @@ class SettingsViewModel @Inject constructor(
         repo.setLiveCalibration(scale, offsetX, offsetY)
 
     fun commitScreenCalibration(scale: Float, offsetX: Float, offsetY: Float) =
-        viewModelScope.launch { repo.commitScreenCalibration(scale, offsetX, offsetY) }
+        viewModelScope.launch {
+            // The screen closes right after this call, so the write must outlive this ViewModel.
+            withContext(NonCancellable) { repo.commitScreenCalibration(scale, offsetX, offsetY) }
+        }
+
+    /** The saved settings read from disk. [settings] starts on defaults, which must never be written back. */
+    suspend fun savedSettings(): AppSettings = repo.current()
 }

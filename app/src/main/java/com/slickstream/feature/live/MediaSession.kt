@@ -13,6 +13,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import com.slickstream.core.common.DeviceProfile
 import com.slickstream.core.diagnostics.Diagnostics
 import com.slickstream.core.model.DataResult
@@ -25,8 +26,11 @@ import com.slickstream.core.repository.SourceRepository
 import com.slickstream.core.repository.TorrentStreamer
 import com.slickstream.data.settings.SettingsRepository
 import com.slickstream.data.source.StreamPicker
+import com.slickstream.feature.player.ProgressGuard
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -63,6 +67,9 @@ class MediaSession(
     private val scope: CoroutineScope,
 ) : TileSession {
 
+    /** Outlives [scope], which is cancelled right after [release]: the last save must still land. */
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override val title: String = LiveMultiView.mediaLabel(seed.item.title, seed.season, seed.episode)
 
     private val _uiState = MutableStateFlow<TileUiState>(TileUiState.Buffering)
@@ -79,7 +86,10 @@ class MediaSession(
     private var remaining: MutableList<StreamSource> = mutableListOf()
     private var current: StreamSource? = null
     private var attempts = 0
+    /** Something has played in this tile, ever. Wording only; see [sourceReady] for the current source. */
     private var hasPlayed = false
+    /** The CURRENT source reached playback. */
+    private var sourceReady = false
     private var generation = 0
 
     /** Where playback starts. Updated from the player so a retry resumes where it broke, not at the seed. */
@@ -88,6 +98,14 @@ class MediaSession(
     private var audible = false
     private var videoEnabled = true
     private var videoCap: LiveMultiView.VideoCap? = null
+    private val background = BackgroundGate()
+
+    /** Skips saves that say nothing new, or that would un-watch a title only glanced at. */
+    private val progressGuard = ProgressGuard()
+    private var progressLoaded = false
+
+    /** Whether to resume when the app returns to the screen. */
+    private var resumeOnForeground = true
 
     fun start() {
         val gen = ++generation
@@ -95,6 +113,14 @@ class MediaSession(
         _uiState.value = TileUiState.Buffering
         mainJob = scope.launch {
             runCatching {
+                if (!progressLoaded) {
+                    val stored = runCatching {
+                        libraryRepository.getProgress(seed.item.id, seed.item.mediaType, seed.season, seed.episode)
+                    }.getOrNull()
+                    if (gen != generation) return@launch
+                    progressGuard.begin(stored)
+                    progressLoaded = true
+                }
                 val details = when (val r = catalogRepository.getDetails(seed.item.id, seed.item.mediaType)) {
                     is DataResult.Success -> r.data
                     is DataResult.Error -> { fail(r.message); return@launch }
@@ -124,18 +150,22 @@ class MediaSession(
     }
 
     private suspend fun playNext(gen: Int) {
+        if (gen != generation || background.deferRestart()) return
         if (attempts >= MAX_SOURCE_ATTEMPTS || remaining.isEmpty()) {
             fail(if (hasPlayed) "This title stopped playing and no other source worked." else "Couldn't start any source for this title.")
             return
         }
         val source = pickFrom(remaining) ?: return fail("No playable source.")
+        if (gen != generation) return
         remaining.remove(source)
         attempts++
         current = source
         diagnostics.breadcrumb("mv.media id=$id attempt=$attempts direct=${source.isDirect} q=${source.quality}")
         tearDownPlayer()
         _uiState.value = TileUiState.Buffering
+        sourceReady = false
         armStartupWatchdog(gen)
+        streamJob?.cancel()
 
         if (source.isDirect) {
             buildPlayer(source.directUrl!!, source.requestHeaders, gen)
@@ -143,7 +173,6 @@ class MediaSession(
         }
         // Torrent: anchor the swarm at the resume point, and wait for the engine's readiness gate.
         val fraction = if (seed.durationMs > 0) (startPositionMs.toFloat() / seed.durationMs).coerceIn(0f, 0.95f) else 0f
-        streamJob?.cancel()
         streamJob = scope.launch {
             torrentStreamer.start(source, fraction).collect { st ->
                 if (gen != generation) return@collect
@@ -162,11 +191,16 @@ class MediaSession(
         val http = DefaultHttpDataSource.Factory()
             .setDefaultRequestProperties(headers)
             .setAllowCrossProtocolRedirects(true)
+            .setUserAgent(headers["User-Agent"] ?: headers["user-agent"] ?: BROWSER_USER_AGENT)
+        // Ride out torrent stalls, but let a dead direct link fail fast so the next source is tried.
+        val loadErrorPolicy =
+            if (current?.isDirect == true) DefaultLoadErrorHandlingPolicy()
+            else DefaultLoadErrorHandlingPolicy(TORRENT_LOAD_RETRIES)
         val renderers = DefaultRenderersFactory(appContext)
             .setEnableDecoderFallback(true)
             .setAllowedVideoJoiningTimeMs(0L)
         val exo = ExoPlayer.Builder(appContext, renderers)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(http))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(http).setLoadErrorHandlingPolicy(loadErrorPolicy))
             .build()
         val item = MediaItem.Builder().setUri(url).apply {
             val path = url.substringBefore('?').lowercase()
@@ -182,12 +216,15 @@ class MediaSession(
                 when (state) {
                     Player.STATE_READY -> {
                         hasPlayed = true
+                        sourceReady = true
+                        background.consumeRestart()   // it came good after all
                         _uiState.value = TileUiState.Playing
                     }
                     Player.STATE_BUFFERING ->
                         _uiState.value = if (hasPlayed) TileUiState.Recovering("Buffering…") else TileUiState.Buffering
                     Player.STATE_ENDED -> {
                         saveProgressNow(completed = true)
+                        progressJob?.cancel()
                         _uiState.value = TileUiState.Error("Finished.")
                     }
                     else -> Unit
@@ -203,7 +240,7 @@ class MediaSession(
         })
         applyTrackParams(exo)
         exo.prepare()
-        exo.playWhenReady = true
+        exo.playWhenReady = !background.inBackground
         _player.value = exo
         startProgressTicker()
     }
@@ -213,7 +250,7 @@ class MediaSession(
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
             delay(STARTUP_BUDGET_MS)
-            if (gen != generation || hasPlayed) return@launch
+            if (gen != generation || sourceReady) return@launch
             diagnostics.breadcrumb("mv.media id=$id startup budget exhausted -> next source")
             playNext(gen)
         }
@@ -224,7 +261,8 @@ class MediaSession(
         progressJob = scope.launch {
             while (isActive) {
                 delay(PROGRESS_TICK_MS)
-                saveProgressNow(completed = false)
+                // Nothing new to record while paused or stalled, and every save is a cloud write.
+                if (_player.value?.isPlaying == true) saveProgressNow(completed = false)
             }
         }
     }
@@ -232,6 +270,8 @@ class MediaSession(
     /** Continue Watching stays truthful even when the film was watched in a corner. */
     private fun saveProgressNow(completed: Boolean) {
         val p = _player.value ?: return
+        // Already saved as completed; don't overwrite that on the way out.
+        if (!completed && p.playbackState == Player.STATE_ENDED) return
         val position = runCatching { p.currentPosition }.getOrDefault(0L)
         val duration = runCatching { p.duration }.getOrDefault(0L).takeIf { it > 0 } ?: seed.durationMs
         if (position <= 0L && !completed) return
@@ -242,10 +282,11 @@ class MediaSession(
             episode = seed.episode,
             positionMs = if (completed && duration > 0) duration else position,
             durationMs = duration,
-            updatedAt = System.currentTimeMillis(),
+            updatedAt = progressGuard.stamp(),
             infoHash = current?.takeIf { !it.isDirect }?.infoHash,
         )
-        scope.launch { runCatching { libraryRepository.saveProgress(seed.item, progress) } }
+        if (!completed && !progressGuard.accept(progress)) return
+        cleanupScope.launch { runCatching { libraryRepository.saveProgress(seed.item, progress) } }
     }
 
     private fun applyTrackParams(exo: ExoPlayer) {
@@ -292,6 +333,20 @@ class MediaSession(
         _player.value?.let { applyTrackParams(it) }
     }
 
+    override fun setBackgrounded(value: Boolean) {
+        if (!background.set(value)) return
+        if (value) {
+            resumeOnForeground = _player.value?.playWhenReady ?: true
+            saveProgressNow(completed = false)
+            _player.value?.playWhenReady = false
+        } else if (background.consumeRestart()) {
+            val gen = generation
+            scope.launch { playNext(gen) }
+        } else {
+            _player.value?.playWhenReady = resumeOnForeground
+        }
+    }
+
     override fun retry() {
         _player.value?.let { p -> runCatching { if (p.currentPosition > 0) startPositionMs = p.currentPosition } }
         streamJob?.cancel()
@@ -310,7 +365,7 @@ class MediaSession(
         tearDownPlayer()
         // Keep the partial download in cache (fast to come back to); just stop feeding a dead tile.
         current?.takeIf { !it.isDirect }?.let { src ->
-            scope.launch { runCatching { torrentStreamer.stop(src.infoHash, removeFiles = false) } }
+            cleanupScope.launch { runCatching { torrentStreamer.stop(src.infoHash, removeFiles = false) } }
         }
     }
 
@@ -318,5 +373,6 @@ class MediaSession(
         const val MAX_SOURCE_ATTEMPTS = 3
         const val STARTUP_BUDGET_MS = 90_000L
         const val PROGRESS_TICK_MS = 10_000L
+        const val TORRENT_LOAD_RETRIES = 12
     }
 }

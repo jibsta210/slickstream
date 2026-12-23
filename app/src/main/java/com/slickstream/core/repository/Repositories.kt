@@ -17,6 +17,9 @@ import com.slickstream.core.model.WatchHistoryItem
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
+/** One page of a catalog list. [items] is after filtering; [hasMore] is about the unfiltered list. */
+data class CatalogPage(val items: List<MediaItem>, val hasMore: Boolean)
+
 /**
  * Catalog metadata (TMDB). Implemented by data/tmdb.
  * Implementations resolve all image paths to full URLs before returning.
@@ -28,6 +31,8 @@ interface CatalogRepository {
     /** Now playing (movies) / on the air (tv). */
     suspend fun getNewAndUpcoming(mediaType: MediaType, page: Int = 1): DataResult<List<MediaItem>>
     suspend fun getByGenre(mediaType: MediaType, genreId: Int, page: Int = 1): DataResult<List<MediaItem>>
+    /** [getByGenre] plus whether TMDB has more pages: filters can empty a page mid-list. */
+    suspend fun getGenrePage(mediaType: MediaType, genreId: Int, page: Int): DataResult<CatalogPage>
     suspend fun getGenres(mediaType: MediaType): DataResult<List<Genre>>
     /** One browse shelf at [page] (see [com.slickstream.core.catalog.Shelves]). Adult profiles only:
      *  a kids profile gets an empty list (its Home/tabs keep their own kid-safe rows). */
@@ -72,6 +77,10 @@ interface ProfileRepository {
     /** The active profile id, persisted across launches. Never empty (defaults to the default profile). */
     val activeProfileId: StateFlow<String>
 
+    /** The same id without the placeholder: emits nothing until the saved choice has been read, so a
+     *  cold start never queries the default profile's library on behalf of someone else. */
+    val storedProfileId: Flow<String> get() = activeProfileId
+
     /** The active profile object (kids flag etc.), or null until first load. */
     val activeProfile: StateFlow<Profile?>
 
@@ -104,11 +113,13 @@ interface TorrentStreamer {
      *  so playback buffers where the user will actually start, not the file head; 0f = play from start.
      *  [concentrate] (streaming default) bases the file at IGNORE so the swarm fills a MOVING WINDOW at the
      *  head/playhead instead of scattering; offline downloads pass false to fetch every piece.
-     *  The returned flow stays hot until cancelled. */
+     *  [background] marks an offline download: it yields bandwidth to whatever is being watched, and its
+     *  own service keeps the app alive. The returned flow stays hot until cancelled. */
     fun start(
         source: StreamSource,
         startPositionFraction: Float = 0f,
         concentrate: Boolean = true,
+        background: Boolean = false,
     ): Flow<StreamStatus>
     suspend fun pause(infoHash: String)
     suspend fun resume(infoHash: String)
@@ -134,7 +145,7 @@ interface TorrentStreamer {
      * nothing to fail over to — strictly worse than the "Finding sources…" it replaced. Recomputed from
      * the engine, so it cannot drift from what the readiness gate will decide.
      */
-    fun warmHeadReady(infoHash: String): Boolean
+    suspend fun warmHeadReady(infoHash: String): Boolean
 
     /**
      * SEASON-PACK precache: warm ANOTHER episode's file inside a torrent that is already attached and
@@ -164,12 +175,18 @@ interface TorrentStreamer {
     /** True while at least one playback/download collector owns this torrent's selected file. */
     fun isStreaming(infoHash: String): Boolean
 
+    /** True while something is being watched whose torrent is still downloading. */
+    fun isPlaybackDownloading(): Boolean
+
+    /** Evict least-recently-used cache until [bytes] fit on disk, or nothing evictable is left. */
+    suspend fun makeRoom(bytes: Long)
+
     /**
-     * System memory pressure (onTrimMemory): evict the on-disk cache down to [maxBytes] on a
-     * background thread, protecting only the currently-streaming + warmed torrents. Non-blocking —
-     * safe to call from the main thread.
+     * System memory pressure (onTrimMemory): trim the on-disk cache back to the user's chosen size on a
+     * background thread, protecting the currently-streaming + warmed torrents. Non-blocking — safe to
+     * call from the main thread.
      */
-    fun onMemoryPressure(maxBytes: Long)
+    fun onMemoryPressure()
 
     /** Length (bytes) of the selected file for a stream, or 0 until known. */
     fun fileLength(infoHash: String): Long
@@ -200,6 +217,8 @@ interface TorrentStreamer {
 /** Google OAuth via Credential Manager. Implemented by feature/auth. */
 interface AuthRepository {
     val currentUser: StateFlow<UserProfile?>
+    /** Signed in to Google but not linked for cloud sync, so nothing syncs until the user signs in again. */
+    val needsSignInToSync: StateFlow<Boolean>
     /** Launches the Google credential flow; requires an Activity context. */
     suspend fun signIn(activity: Activity): DataResult<UserProfile>
     /** Complete sign-in from a Google ID token obtained out-of-band (e.g. handed over from a phone). */

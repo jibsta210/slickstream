@@ -44,6 +44,9 @@ class AuthViewModel @Inject constructor(
     /** The signed-in user as kept by the repository (seeded from DataStore on init). */
     val user: StateFlow<UserProfile?> = authRepository.currentUser
 
+    /** The account is stored but not linked for sync (see [AuthRepository.needsSignInToSync]). */
+    val needsSignInToSync: StateFlow<Boolean> = authRepository.needsSignInToSync
+
     val uiState: StateFlow<AuthUiState> =
         combine(authRepository.currentUser, interaction) { user, ui ->
             AuthUiState(

@@ -37,6 +37,7 @@ class LiveFloatingWindowTest {
         override fun setAudible(value: Boolean) = Unit
         override fun setVideoEnabled(value: Boolean) = Unit
         override fun setVideoCap(cap: LiveMultiView.VideoCap?) = Unit
+        override fun setBackgrounded(value: Boolean) = Unit
         override fun retry() = Unit
         override fun release() = Unit
     }

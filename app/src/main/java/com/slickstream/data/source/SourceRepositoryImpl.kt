@@ -134,7 +134,7 @@ class SourceRepositoryImpl @Inject constructor(
             resolveCache[key]?.let { return it.result }
             inFlight[key]?.also { it.waiters++ } ?: SharedResolve(
                 deferred = resolveScope.async(start = CoroutineStart.LAZY) {
-                    resolveAndCache(key, details, type, id, customBases, autoBases)
+                    resolveAndCache(key, details, season, episode, type, id, customBases, autoBases)
                 },
                 waiters = 1,
             ).also { inFlight[key] = it }
@@ -167,6 +167,8 @@ class SourceRepositoryImpl @Inject constructor(
     private suspend fun resolveAndCache(
         key: ResolveKey,
         details: MediaDetails,
+        season: Int?,
+        episode: Int?,
         type: String,
         id: String,
         customBases: List<String>,
@@ -181,15 +183,16 @@ class SourceRepositoryImpl @Inject constructor(
                 // FREE availability signal: every real resolution (details open, prewarm, play) records
                 // whether this title has anything to play, so the catalog can stop headlining dead
                 // titles. Success-only — a network error says nothing about availability.
+                // The index holds one verdict per TITLE, so see [availabilityOf] for which episodes count.
                 // Also derive a CAM-only verdict: among the sources a user could actually PLAY, are they
                 // ALL cinema-cams? If so the card gets a "CAM" badge. Basing it on playable rows (not the
                 // whole list) means a lone unplayable junk row can't hide a real CAM-only title, and a
                 // single real WEB/BluRay release clears the badge.
                 val playable = result.data.filter { it.playable }
                 val camOnly = playable.isNotEmpty() && playable.all { it.isCam }
-                sourceStatusStore.record(
-                    details.item.id, details.item.mediaType, result.data.isNotEmpty(), camOnly,
-                )
+                availabilityOf(details.item.mediaType, season, episode, result.data.isNotEmpty(), camOnly)?.let {
+                    sourceStatusStore.record(details.item.id, details.item.mediaType, it.hasSources, it.camOnly)
+                }
             }
             return result
         } catch (e: CancellationException) {
@@ -530,17 +533,6 @@ class SourceRepositoryImpl @Inject constructor(
         return out.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
     }
 
-    private fun parseQuality(text: String): String {
-        val upper = text.uppercase(Locale.ROOT)
-        return when {
-            "2160P" in upper || "4K" in upper || "UHD" in upper -> "4K"
-            "1080P" in upper || "FULLHD" in upper || "FHD" in upper -> "1080p"
-            "720P" in upper || "HD" in upper -> "720p"
-            "480P" in upper -> "480p"
-            else -> "SD"
-        }
-    }
-
     private fun parseSeeders(text: String): Int? {
         // Torrentio formats seeders as "👤 123"; also tolerate "Seeders: 123" variants.
         SEEDER_EMOJI_REGEX.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
@@ -645,5 +637,40 @@ class SourceRepositoryImpl @Inject constructor(
             "udp://opentracker.io:6969/announce",
             "https://tracker.gbitt.info:443/announce",
         )
+    }
+}
+
+/** What one resolve says about the whole title, for [SourceStatusStore]. */
+internal data class Availability(val hasSources: Boolean, val camOnly: Boolean)
+
+/**
+ * Judge a title from one resolve, or null when it proves nothing. Finding sources always counts, but for a
+ * show an empty or CAM-only answer counts only for S1E1: a later episode may simply not be out yet, and
+ * must not hide the whole show. [season]/[episode] are TMDB's, not the IMDB numbering that was queried.
+ */
+internal fun availabilityOf(
+    mediaType: MediaType,
+    season: Int?,
+    episode: Int?,
+    hasSources: Boolean,
+    camOnly: Boolean,
+): Availability? = when {
+    mediaType != MediaType.TV || (season == 1 && episode == 1) -> Availability(hasSources, camOnly)
+    hasSources -> Availability(hasSources = true, camOnly = false)
+    else -> null
+}
+
+/** Resolution label for a release. An explicit resolution wins over loose words: "1080p.UHD.BluRay" is a
+ *  1080p encode of a 4K disc, and "480p.HDTV" is not HD. */
+internal fun parseQuality(text: String): String {
+    val upper = text.uppercase(Locale.ROOT)
+    return when {
+        "2160P" in upper -> "4K"
+        "1080P" in upper || "FULLHD" in upper || "FHD" in upper -> "1080p"
+        "720P" in upper -> "720p"
+        "480P" in upper || "576P" in upper -> "480p"
+        "4K" in upper || "UHD" in upper -> "4K"
+        "HD" in upper -> "720p"
+        else -> "SD"
     }
 }

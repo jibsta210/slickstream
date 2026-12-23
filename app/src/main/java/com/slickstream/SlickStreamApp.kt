@@ -49,7 +49,7 @@ class SlickStreamApp : Application(), ImageLoaderFactory {
             diagnostics.installCrashRecorder()
             diagnostics.flushPendingCrash()
         }
-        // Warm the libtorrent session + DHT at launch (off-main) so the DHT routing table is already
+        // Load libtorrent and warm its session + DHT at launch (off-main) so the DHT routing table is already
         // bootstrapped — and the persisted .session_state restored — by the time the user presses
         // Play. Otherwise the first stream pays session.start + DHT bootstrap on the critical path.
         // ensureStarted() is idempotent (AtomicBoolean guard), so this is safe to fire-and-forget.
@@ -60,7 +60,11 @@ class SlickStreamApp : Application(), ImageLoaderFactory {
         // cold start finds peers fast even if the process is later killed.
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStop(owner: LifecycleOwner) {
-                appIoScope.launch { runCatching { torrentEngine.saveSessionState() } }
+                appIoScope.launch {
+                    // The process may be killed any time from here: keep what each stream has so far.
+                    runCatching { torrentEngine.checkpointStreaming() }
+                    runCatching { torrentEngine.saveSessionState() }
+                }
             }
         })
     }
@@ -88,22 +92,19 @@ class SlickStreamApp : Application(), ImageLoaderFactory {
 
     /**
      * Shed memory under system pressure. Coil auto-trims its own image cache via its ComponentCallbacks,
-     * but nothing was reclaiming the on-disk torrent cache except at stream-start — so a long TV session
-     * with several multi-GB torrents kept growing until the OS killed the process. On real pressure,
-     * evict the torrent cache down to a tight budget (the currently-streaming torrent is always kept).
+     * and on real pressure the torrent cache is trimmed back to the size the user chose. Never below it:
+     * deleting films from disk frees no RAM.
+     *
+     * Only the RUNNING_* levels mean pressure. UI_HIDDEN and BACKGROUND are higher numbers but arrive on
+     * every press of Home; reacting to them wiped partly watched titles.
      */
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level < ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) return
-        val budget = if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
-            512L * 1024 * 1024   // critical: cut hard to ~512 MB
-        } else {
-            2L * 1024 * 1024 * 1024   // low: trim toward ~2 GB
-        }
+        if (level != ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW &&
+            level != ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        ) return
         // Via the streamer, which knows which hashes are actively streaming/warmed (protected) and
-        // runs the eviction off-main. The old direct enforceBudget(maxBytes=…) call resolved to the
-        // isActive-filtered overload — paused-in-session torrents were all excluded, so it freed
-        // nothing — and walked the multi-GB cache tree on the main thread.
-        runCatching { torrentStreamer.onMemoryPressure(budget) }
+        // runs the eviction off-main.
+        runCatching { torrentStreamer.onMemoryPressure() }
     }
 }

@@ -2,6 +2,7 @@ package com.slickstream.feature.catalog
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,6 +19,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -32,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,7 +79,7 @@ fun CategoryScreen(
         if (shouldPage && state.items.isNotEmpty()) viewModel.loadMore()
     }
 
-    androidx.compose.foundation.layout.Column(modifier = modifier.fillMaxSize()) {
+    Column(modifier = modifier.fillMaxSize()) {
         CategoryTopBar(title = genreName, mediaType = mediaType, onBack = onBack)
 
         // Filters the loaded titles client-side; paging still walks the full genre list.
@@ -136,8 +140,30 @@ fun CategoryScreen(
                             CircularProgressIndicator(color = Brand.Violet, strokeWidth = 3.dp, modifier = Modifier.size(28.dp))
                         }
                     }
+                } else if (state.pagingFailed && query.isBlank()) {
+                    item(key = "load-more", span = { GridItemSpan(maxLineSpan) }) {
+                        PagingFailedFooter(onRetry = viewModel::loadMore)
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PagingFailedFooter(onRetry: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("Couldn't load more titles.", style = MaterialTheme.typography.bodyMedium, color = Brand.OnSurfaceDim)
+        Button(
+            onClick = onRetry,
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Brand.Violet, contentColor = Color.White),
+        ) {
+            Text("Try again", style = MaterialTheme.typography.labelLarge)
         }
     }
 }

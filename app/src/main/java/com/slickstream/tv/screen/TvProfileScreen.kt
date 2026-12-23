@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.automirrored.rounded.Logout
@@ -52,7 +54,11 @@ import androidx.tv.material3.Text
 import com.slickstream.core.model.Profile
 import com.slickstream.core.repository.AuthRepository
 import com.slickstream.feature.profile.ProfileViewModel
+import com.slickstream.tv.components.ConsumeOnResume
 import com.slickstream.tv.components.TvConfirmDialog
+import com.slickstream.tv.components.TvFocusAnchor
+import com.slickstream.tv.components.rememberTvFocusTicket
+import com.slickstream.tv.components.tvFocusAnchor
 import com.slickstream.ui.components.ProfileAvatar
 import com.slickstream.ui.theme.Brand
 import dagger.hilt.EntryPoint
@@ -96,6 +102,7 @@ fun TvProfileScreen(
     val context = LocalContext.current
     val authRepository = remember { authRepository(context) }
     val user by authRepository.currentUser.collectAsStateWithLifecycle()
+    val needsSignInToSync by authRepository.needsSignInToSync.collectAsStateWithLifecycle()
     val profiles by profileViewModel.profiles.collectAsStateWithLifecycle()
     val activeProfile by profileViewModel.activeProfile.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -107,13 +114,41 @@ fun TvProfileScreen(
     var signInError by remember { mutableStateOf<String?>(null) }
     var showPairing by remember { mutableStateOf(false) }
 
+    // Back from Settings, Downloads and the rest returns to the button that opened them.
+    val focusTicket = rememberTvFocusTicket()
+    focusTicket.ConsumeOnResume()
+    fun openFrom(key: String, open: () -> Unit) {
+        focusTicket.record("", key)
+        open()
+    }
+    fun returnAnchor(key: String): TvFocusAnchor? = focusTicket.anchor.takeIf { focusTicket.pendingItem == key }
+
+    // The sign-in overlay takes focus while it is up and its focused button goes with it, so hand focus
+    // back to the button it was opened from.
+    val accountAnchor = remember { TvFocusAnchor() }
+    var pairingWasOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(showPairing) {
+        if (showPairing) {
+            pairingWasOpen = true
+        } else if (pairingWasOpen) {
+            pairingWasOpen = false
+            accountAnchor.reset()
+            accountAnchor.requestUntilFocused()
+        }
+    }
+
     // Switching is the primary profile action, so land on the active identity once. A later switch
     // updates the active marker without yanking D-pad focus back to that tile.
     val firstFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     var initialFocusRequested by remember { mutableStateOf(false) }
     val initialFocusId = activeProfile?.id ?: profiles.firstOrNull()?.id
     LaunchedEffect(initialFocusId) {
-        if (initialFocusId == null || initialFocusRequested) return@LaunchedEffect
+        if (initialFocusRequested) return@LaunchedEffect
+        if (focusTicket.isReturning && focusTicket.anchor.requestUntilFocused()) {
+            initialFocusRequested = true
+            return@LaunchedEffect
+        }
+        if (initialFocusId == null) return@LaunchedEffect
         repeat(20) {
             kotlinx.coroutines.delay(40)
             if (runCatching { firstFocus.requestFocus() }.isSuccess) {
@@ -127,7 +162,9 @@ fun TvProfileScreen(
         modifier = modifier
             .fillMaxSize()
             .background(Brand.Background)
-            .padding(start = 56.dp, end = 56.dp, top = 36.dp),
+            // Sized to fit 540dp at the default density; larger densities scroll to the last actions.
+            .verticalScroll(rememberScrollState())
+            .padding(start = 56.dp, end = 56.dp, top = 36.dp, bottom = 27.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -142,7 +179,12 @@ fun TvProfileScreen(
                 text = buildString {
                     append("Profiles & settings")
                     if (activeProfile?.isKids == true) append(" · Kids")
-                    append(user?.email?.let { " · Syncing with $it" } ?: " · Local only")
+                    append(
+                        when {
+                            needsSignInToSync -> " · Not syncing. Sign in again to sync."
+                            else -> user?.email?.let { " · Syncing with $it" } ?: " · Local only"
+                        },
+                    )
                 },
                 style = MaterialTheme.typography.bodyLarge,
                 color = Brand.OnSurfaceDim,
@@ -173,43 +215,56 @@ fun TvProfileScreen(
                     )
                 }
                 item {
-                    ManageProfilesItem(onClick = onManageProfiles)
+                    ManageProfilesItem(
+                        onClick = { openFrom("profiles", onManageProfiles) },
+                        focusAnchor = returnAnchor("profiles"),
+                    )
                 }
             }
         }
 
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.width(520.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.width(520.dp)) {
             ProfileAction(
                 icon = Icons.Rounded.Settings,
                 label = "Settings",
-                onClick = onOpenSettings,
+                onClick = { openFrom("settings", onOpenSettings) },
+                focusAnchor = returnAnchor("settings"),
             )
 
             ProfileAction(
                 icon = Icons.Rounded.Download,
                 label = "Downloads",
-                onClick = onOpenDownloads,
+                onClick = { openFrom("downloads", onOpenDownloads) },
+                focusAnchor = returnAnchor("downloads"),
             )
 
             ProfileAction(
                 icon = Icons.Rounded.BugReport,
                 label = "Diagnostics",
-                onClick = onOpenDiagnostics,
+                onClick = { openFrom("diagnostics", onOpenDiagnostics) },
+                focusAnchor = returnAnchor("diagnostics"),
             )
 
-            if (user == null) {
-                ProfileAction(
-                    icon = Icons.AutoMirrored.Rounded.Login,
-                    label = "Sign in with Google",
-                    onClick = { signInError = null; showPairing = true },
-                )
-            } else {
-                ProfileAction(
-                    icon = Icons.AutoMirrored.Rounded.Logout,
-                    label = "Sign out",
-                    onClick = { dialog = ProfileDialog.SignOut },
-                )
-            }
+            // One button that changes label, so it keeps focus when the account state flips.
+            // An account that isn't linked for sync needs signing in again, not signing out.
+            val signedIn = user != null && !needsSignInToSync
+            ProfileAction(
+                icon = if (signedIn) Icons.AutoMirrored.Rounded.Logout else Icons.AutoMirrored.Rounded.Login,
+                label = when {
+                    signedIn -> "Sign out"
+                    needsSignInToSync -> "Sign in again to sync"
+                    else -> "Sign in with Google"
+                },
+                onClick = {
+                    if (signedIn) {
+                        dialog = ProfileDialog.SignOut
+                    } else {
+                        signInError = null
+                        showPairing = true
+                    }
+                },
+                focusAnchor = accountAnchor,
+            )
 
             ProfileAction(
                 icon = Icons.Rounded.DeleteSweep,
@@ -352,7 +407,7 @@ private fun QuickProfileItem(
 }
 
 @Composable
-private fun ManageProfilesItem(onClick: () -> Unit) {
+private fun ManageProfilesItem(onClick: () -> Unit, focusAnchor: TvFocusAnchor?) {
     val shape = RoundedCornerShape(14.dp)
     Surface(
         onClick = onClick,
@@ -370,7 +425,7 @@ private fun ManageProfilesItem(onClick: () -> Unit) {
             ),
         ),
         scale = ClickableSurfaceDefaults.scale(scale = 1f, focusedScale = 1.04f),
-        modifier = Modifier.width(190.dp).height(76.dp),
+        modifier = Modifier.tvFocusAnchor(focusAnchor).width(190.dp).height(76.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -392,7 +447,7 @@ private fun ProfileAction(
     label: String,
     onClick: () -> Unit,
     destructive: Boolean = false,
-    focusRequester: androidx.compose.ui.focus.FocusRequester? = null,
+    focusAnchor: TvFocusAnchor? = null,
 ) {
     val shape = RoundedCornerShape(14.dp)
     Surface(
@@ -415,9 +470,9 @@ private fun ProfileAction(
         ),
         scale = ClickableSurfaceDefaults.scale(scale = 1f, focusedScale = 1.03f),
         modifier = Modifier
-            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .tvFocusAnchor(focusAnchor)
             .fillMaxWidth()
-            .height(64.dp),
+            .height(48.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxSize().padding(horizontal = 22.dp),

@@ -1,14 +1,23 @@
 package com.slickstream.tv
 
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -18,6 +27,8 @@ import androidx.navigation.navArgument
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.slickstream.core.model.MediaItem
 import com.slickstream.core.model.MediaType
+import com.slickstream.feature.details.MediaPreviews
+import com.slickstream.feature.home.HeroPlayViewModel
 import com.slickstream.feature.profile.ProfileViewModel
 import com.slickstream.navigation.NavArg
 import com.slickstream.navigation.Routes
@@ -38,6 +49,8 @@ import com.slickstream.tv.screen.TvProfilePickerScreen
 import com.slickstream.tv.screen.TvProfileScreen
 import com.slickstream.tv.screen.TvSearchScreen
 import com.slickstream.ui.theme.Brand
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 
 /**
  * Root Android TV composable, referenced from [com.slickstream.MainActivity].
@@ -55,14 +68,15 @@ fun TvApp() {
         val currentRoute = backStack?.destination?.route
         val profileViewModel: ProfileViewModel = hiltViewModel()
         val activeProfile by profileViewModel.activeProfile.collectAsStateWithLifecycle()
+        val heroPlay: HeroPlayViewModel = hiltViewModel()
 
         // On app launch, land focus on the nav rail (the selected/Home item) so it's obvious you're in
         // the menu — otherwise focus went to the home hero and a RIGHT press scrolled the carousel when
         // the user expected to move through the menu. Fires once; the retry rides past first layout.
-        val railFocus = remember { androidx.compose.ui.focus.FocusRequester() }
-        androidx.compose.runtime.LaunchedEffect(Unit) {
+        val railFocus = remember { FocusRequester() }
+        LaunchedEffect(Unit) {
             repeat(15) {
-                kotlinx.coroutines.delay(40)
+                delay(40)
                 if (runCatching { railFocus.requestFocus() }.isSuccess) return@LaunchedEffect
             }
         }
@@ -81,6 +95,23 @@ fun TvApp() {
             currentRoute == Routes.FAVORITES ||
             currentRoute == Routes.PROFILE
 
+        // Safety net: a remote with nothing focused feels dead. Each screen restores its own focus first
+        // (see TvFocusTicket); if nothing holds it after that, the menu takes it.
+        var shellHasFocus by remember { mutableStateOf(false) }
+        var railFocusNow by remember { mutableStateOf(false) }
+        LaunchedEffect(currentRoute) {
+            if (!showRail) return@LaunchedEffect
+            snapshotFlow { shellHasFocus }.collectLatest { hasFocus ->
+                if (hasFocus) return@collectLatest
+                val wait = if (railFocusNow) 60L else FOCUS_RESTORE_GRACE_MS
+                railFocusNow = false
+                repeat(5) {
+                    delay(wait)
+                    runCatching { railFocus.requestFocus() }
+                }
+            }
+        }
+
         // Resolve which rail item is highlighted from the current route.
         val selectedRoute = when (currentRoute) {
             Routes.MOVIES -> Routes.MOVIES
@@ -92,7 +123,18 @@ fun TvApp() {
             else -> Routes.HOME
         }
 
+        // False while a screen change is still settling, so a double or bouncing OK can't open two copies.
+        fun canNavigate(): Boolean =
+            navController.currentBackStackEntry?.lifecycle?.currentState
+                ?.isAtLeast(Lifecycle.State.RESUMED) == true
+
+        fun open(route: String) {
+            if (canNavigate()) navController.navigate(route)
+        }
+
         fun openDetails(item: MediaItem) {
+            if (!canNavigate()) return
+            MediaPreviews.put(item)
             navController.navigate(Routes.details(item.mediaType, item.id))
         }
 
@@ -103,11 +145,24 @@ fun TvApp() {
             episode: Int? = null,
             startOver: Boolean = false,
         ) {
-            navController.navigate(Routes.player(type, id, season, episode, startOver))
+            open(Routes.player(type, id, season, episode, startOver))
         }
 
         fun openCategory(type: MediaType, genreId: Int, name: String) {
-            navController.navigate(Routes.category(type, genreId, name))
+            open(Routes.category(type, genreId, name))
+        }
+
+        // Sources are looked up per episode, so Play on a show always has to name one.
+        fun playFromHero(item: MediaItem) {
+            val first = if (item.mediaType == MediaType.TV) 1 else null
+            heroPlay.play(
+                item = item,
+                onFromStart = { openPlayer(it.mediaType, it.id, first, first) },
+                onResume = { h ->
+                    openPlayer(h.media.mediaType, h.media.id, h.progress.season, h.progress.episode)
+                },
+                onDetails = ::openDetails,
+            )
         }
 
         Box(
@@ -115,7 +170,11 @@ fun TvApp() {
                 .fillMaxSize()
                 .background(Brand.Background),
         ) {
-            Row(Modifier.fillMaxSize()) {
+            Row(
+                Modifier
+                    .fillMaxSize()
+                    .onFocusChanged { shellHasFocus = it.hasFocus },
+            ) {
                 if (showRail) {
                     TvNavRail(
                         selectedRoute = selectedRoute,
@@ -140,11 +199,17 @@ fun TvApp() {
                         navController = navController,
                         startDestination = Routes.HOME,
                         modifier = Modifier.fillMaxSize(),
+                        // Instant. The default is a 700ms crossfade that keeps two full screens
+                        // composed and blended, while the outgoing one re-lays out without the rail.
+                        enterTransition = { EnterTransition.None },
+                        exitTransition = { ExitTransition.None },
+                        popEnterTransition = { EnterTransition.None },
+                        popExitTransition = { ExitTransition.None },
                     ) {
                         composable(Routes.HOME) {
                             TvHomeScreen(
                                 onMediaClick = ::openDetails,
-                                onPlayClick = { item -> openPlayer(item.mediaType, item.id) },
+                                onPlayClick = ::playFromHero,
                                 // Resume carries the saved season/episode so TV shows find episode
                                 // sources (plain onPlayClick would play the show with no episode). A
                                 // FINISHED show episode resumes the NEXT one, so a series you're working
@@ -161,7 +226,7 @@ fun TvApp() {
                             TvCatalogScreen(
                                 mediaType = MediaType.MOVIE,
                                 onMediaClick = ::openDetails,
-                                onPlayClick = { item -> openPlayer(item.mediaType, item.id) },
+                                onPlayClick = ::playFromHero,
                                 onCategoryClick = { gid, name -> openCategory(MediaType.MOVIE, gid, name) },
                             )
                         }
@@ -170,7 +235,7 @@ fun TvApp() {
                             TvCatalogScreen(
                                 mediaType = MediaType.TV,
                                 onMediaClick = ::openDetails,
-                                onPlayClick = { item -> openPlayer(item.mediaType, item.id) },
+                                onPlayClick = ::playFromHero,
                                 onCategoryClick = { gid, name -> openCategory(MediaType.TV, gid, name) },
                             )
                         }
@@ -201,7 +266,7 @@ fun TvApp() {
                         }
 
                         composable(Routes.SPORTS) {
-                            TvSportsScreen(onOpenPlayer = { navController.navigate(Routes.LIVE) })
+                            TvSportsScreen(onOpenPlayer = { navController.navigate(Routes.LIVE) { launchSingleTop = true } })
                         }
 
                         composable(Routes.LIVE) {
@@ -214,10 +279,10 @@ fun TvApp() {
 
                         composable(Routes.PROFILE) {
                             TvProfileScreen(
-                                onOpenSettings = { navController.navigate(Routes.SETTINGS) },
-                                onManageProfiles = { navController.navigate(Routes.PROFILE_PICKER) },
-                                onOpenDownloads = { navController.navigate(Routes.DOWNLOADS) },
-                                onOpenDiagnostics = { navController.navigate(Routes.DIAGNOSTICS) },
+                                onOpenSettings = { open(Routes.SETTINGS) },
+                                onManageProfiles = { open(Routes.PROFILE_PICKER) },
+                                onOpenDownloads = { open(Routes.DOWNLOADS) },
+                                onOpenDiagnostics = { open(Routes.DIAGNOSTICS) },
                             )
                         }
 
@@ -234,6 +299,7 @@ fun TvApp() {
                         composable(Routes.PROFILE_PICKER) {
                             TvProfilePickerScreen(
                                 onProfileChosen = {
+                                    railFocusNow = true
                                     navController.navigate(Routes.HOME) {
                                         popUpTo(Routes.HOME) { inclusive = true }
                                         launchSingleTop = true
@@ -244,7 +310,7 @@ fun TvApp() {
 
                         composable(Routes.SETTINGS) {
                             TvSettingsScreen(
-                                onOpenCalibration = { navController.navigate(Routes.SCREEN_CALIBRATION) },
+                                onOpenCalibration = { open(Routes.SCREEN_CALIBRATION) },
                             )
                         }
 
@@ -323,6 +389,9 @@ fun TvApp() {
         }
     }
 }
+
+/** Longer than a screen needs to put focus back on the tile it was left through. */
+private const val FOCUS_RESTORE_GRACE_MS = 900L
 
 /** Navigate to a top-level section, keeping a single instance on the back stack. */
 private fun navigateTopLevel(

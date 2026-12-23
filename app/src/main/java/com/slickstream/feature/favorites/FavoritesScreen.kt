@@ -40,8 +40,8 @@ import com.slickstream.ui.components.SectionHeader
 import com.slickstream.ui.theme.Brand
 
 /**
- * Favourites tab. A poster grid of saved titles when signed in, with friendly empty states for
- * the signed-out and the signed-in-but-empty cases.
+ * Favourites tab. A poster grid of saved titles, with friendly empty states for the signed-out and
+ * the signed-in-but-empty cases.
  */
 @Composable
 fun FavoritesScreen(
@@ -57,8 +57,9 @@ fun FavoritesScreen(
         SectionHeader(title = "Favourites")
 
         when {
-            !isSignedIn -> SignInEmptyState(onSignIn = onSignIn)
             state.loading -> LoadingState(modifier = Modifier.fillMaxSize())
+            // Favourites are saved on this device with or without an account.
+            !isSignedIn && state.isEmpty -> SignInEmptyState(onSignIn = onSignIn)
             state.isEmpty -> NoFavoritesEmptyState()
             else -> {
                 FavoritesFilterChips(

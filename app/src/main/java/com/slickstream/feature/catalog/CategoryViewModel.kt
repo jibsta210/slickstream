@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.slickstream.core.model.DataResult
 import com.slickstream.core.model.MediaItem
 import com.slickstream.core.model.MediaType
+import com.slickstream.core.repository.CatalogPage
 import com.slickstream.core.repository.CatalogRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,6 +36,8 @@ class CategoryViewModel @Inject constructor(
         val isPaging: Boolean = false,
         val error: String? = null,
         val endReached: Boolean = false,
+        /** The last attempt to load more added nothing, so the grid offers a retry. */
+        val pagingFailed: Boolean = false,
     ) {
         val isEmpty: Boolean get() = items.isEmpty()
     }
@@ -99,31 +102,57 @@ class CategoryViewModel @Inject constructor(
         val type = mediaType ?: return
         if (loading) return
         loading = true
-        val next = page + 1
         viewModelScope.launch {
-            if (next > 1) _state.update { it.copy(isPaging = true) }
-            when (val result = catalog.getByGenre(type, genreId, next)) {
-                is DataResult.Success -> {
-                    page = next
-                    val merged = (_state.value.items + result.data)
-                        .distinctBy { "${it.mediaType.name}-${it.id}" }
-                    _state.value = _state.value.copy(
-                        items = merged,
-                        isLoading = false,
-                        isPaging = false,
-                        error = null,
-                        endReached = result.data.isEmpty(),
-                    )
-                }
-                is DataResult.Error -> _state.update {
-                    it.copy(
-                        isLoading = false,
-                        isPaging = false,
-                        error = if (it.items.isEmpty()) result.message else null,
-                    )
-                }
+            val before = _state.value.items
+            if (before.isNotEmpty()) _state.update { it.copy(isPaging = true, pagingFailed = false) }
+            val run = loadUntilNew(before, page) { catalog.getGenrePage(type, genreId, it) }
+            page = run.page
+            _state.update {
+                it.copy(
+                    items = run.items,
+                    isLoading = false,
+                    isPaging = false,
+                    error = if (run.items.isEmpty()) run.error else null,
+                    endReached = run.endReached,
+                    pagingFailed = run.items.size == before.size && !run.endReached,
+                )
             }
             loading = false
         }
     }
 }
+
+/** Where the grid stands after one "load more". */
+internal data class PagingRun(
+    val items: List<MediaItem>,
+    val page: Int,
+    val endReached: Boolean,
+    val error: String? = null,
+)
+
+/**
+ * Load the page after [page], continuing past pages that add nothing new (all filtered out, or all
+ * repeats) so the grid doesn't stop at one. Gives up after [MAX_PAGES_PER_RUN] pages.
+ */
+internal suspend fun loadUntilNew(
+    items: List<MediaItem>,
+    page: Int,
+    load: suspend (Int) -> DataResult<CatalogPage>,
+): PagingRun {
+    var last = page
+    repeat(MAX_PAGES_PER_RUN) {
+        when (val result = load(last + 1)) {
+            is DataResult.Error -> return PagingRun(items, last, endReached = false, error = result.message)
+            is DataResult.Success -> {
+                last++
+                val merged = (items + result.data.items).distinctBy { "${it.mediaType.name}-${it.id}" }
+                val end = !result.data.hasMore
+                if (merged.size > items.size || end) return PagingRun(merged, last, endReached = end)
+            }
+        }
+    }
+    return PagingRun(items, last, endReached = false)
+}
+
+/** The page asked for, plus up to 3 more when it adds nothing. */
+private const val MAX_PAGES_PER_RUN = 4

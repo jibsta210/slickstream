@@ -29,6 +29,9 @@ class StreamHttpServer(
     // stream; local playback still uses the 127.0.0.1 baseUrl below.
 ) : NanoHTTPD(null as String?, 0 /* ephemeral port */) {
 
+    /** Open response bodies per torrent, oldest first. */
+    private val openStreams = HashMap<String, MutableList<TorrentFileInputStream>>()
+
     init {
         // NanoHTTPD's default runner creates one unbounded thread per connection. Missing torrent
         // ranges can block for tens of seconds, so player retries/cast requests could otherwise retain
@@ -119,7 +122,7 @@ class StreamHttpServer(
     private fun serveFull(infoHash: String, file: File, totalLength: Long, mime: String): Response {
         // The InputStream performs the single authoritative range wait. A second preflight used to wait
         // 30s, ignore failure, send HTTP 200, then wait another 22–30s for the same missing piece.
-        val stream = TorrentFileInputStream(engine, infoHash, file, 0, totalLength - 1)
+        val stream = openStream(infoHash, file, 0, totalLength - 1)
         val resp = newFixedLengthResponse(Response.Status.OK, mime, stream, totalLength)
         addCommonHeaders(resp, totalLength)
         return resp
@@ -138,11 +141,37 @@ class StreamHttpServer(
         if (start > end || start < 0) return rangeNotSatisfiable(totalLength)
 
         val contentLength = end - start + 1
-        val stream = TorrentFileInputStream(engine, infoHash, file, start, end)
+        val stream = openStream(infoHash, file, start, end)
         val resp = newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, stream, contentLength)
         addCommonHeaders(resp, totalLength)
         resp.addHeader("Content-Range", "bytes $start-$end/$totalLength")
         return resp
+    }
+
+    /**
+     * Open a body stream, and cancel the oldest ones still waiting for data once there are too many.
+     * A worker blocked on missing pieces only notices that its player has seeked away when it next
+     * writes, so without this every abandoned seek holds a worker for the full read timeout.
+     */
+    private fun openStream(infoHash: String, file: File, start: Long, end: Long): TorrentFileInputStream {
+        val stream = TorrentFileInputStream(engine, infoHash, file, start, end) { closed ->
+            synchronized(openStreams) {
+                openStreams[infoHash]?.let { list ->
+                    list.remove(closed)
+                    if (list.isEmpty()) openStreams.remove(infoHash)
+                }
+            }
+        }
+        synchronized(openStreams) {
+            val list = openStreams.getOrPut(infoHash) { mutableListOf() }
+            var excess = list.size + 1 - MAX_OPEN_STREAMS
+            for (older in list) {
+                if (excess <= 0) break
+                if (older.cancelIfWaiting()) excess--
+            }
+            list.add(stream)
+        }
+        return stream
     }
 
     private fun rangeNotSatisfiable(totalLength: Long): Response {
@@ -217,7 +246,18 @@ class StreamHttpServer(
         private val file: File,
         private val start: Long,
         private val end: Long,
+        private val onClosed: (TorrentFileInputStream) -> Unit,
     ) : InputStream() {
+
+        /** Blocked on pieces that aren't on disk yet. */
+        @Volatile private var waiting = false
+        @Volatile private var cancelled = false
+
+        /** Give up on this read if it is stuck waiting for data. Returns true when it was, or already had. */
+        fun cancelIfWaiting(): Boolean {
+            if (waiting) cancelled = true
+            return cancelled
+        }
 
         private var position = start
         private var raf: RandomAccessFile? = null
@@ -281,13 +321,19 @@ class StreamHttpServer(
             // the bottleneck is elsewhere (disk flush / decode). Only slow waits are logged, so a healthy
             // stream stays silent instead of spamming the log on every 1 MB chunk.
             val waitStart = System.currentTimeMillis()
-            val ready = runBlocking {
-                engine.ensureRange(infoHash, fillStart, fillEnd, readWaitMs)
+            waiting = true
+            val ready = try {
+                runBlocking {
+                    engine.ensureRange(infoHash, fillStart, fillEnd, readWaitMs) { cancelled }
+                }
+            } finally {
+                waiting = false
             }
             val waitedMs = System.currentTimeMillis() - waitStart
             if (waitedMs >= SLOW_READ_LOG_MS) {
                 Log.w(TAG, "slow range wait ${waitedMs}ms for $fillStart-$fillEnd ready=$ready")
             }
+            if (cancelled) throw IOException("read at $fillStart superseded by a newer request")
             if (!ready) throw IOException("range $fillStart-$fillEnd not available")
 
             // Pieces report present, but libtorrent flips the bitfield on hash-pass *before* its
@@ -329,6 +375,7 @@ class StreamHttpServer(
         override fun close() {
             runCatching { raf?.close() }
             raf = null
+            onClosed(this)
         }
 
         companion object {
@@ -352,5 +399,7 @@ class StreamHttpServer(
         private const val MAX_HTTP_WORKERS = 12
         private const val MAX_PENDING_CONNECTIONS = 24
 
+        /** A player uses one connection, briefly two around a seek. More than this means abandoned ones. */
+        private const val MAX_OPEN_STREAMS = 3
     }
 }

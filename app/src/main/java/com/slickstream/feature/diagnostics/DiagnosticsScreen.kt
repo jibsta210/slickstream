@@ -1,6 +1,10 @@
 package com.slickstream.feature.diagnostics
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,10 +12,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -22,26 +26,43 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
+import com.slickstream.core.common.DeviceProfile
 import com.slickstream.core.diagnostics.Diagnostics
 import com.slickstream.ui.theme.Brand
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @HiltViewModel
 class DiagnosticsViewModel @Inject constructor(
     val diagnostics: Diagnostics,
-) : ViewModel()
+    deviceProfile: DeviceProfile,
+) : ViewModel() {
+    val isTv: Boolean = deviceProfile.isTv
+}
 
 /**
  * On-screen diagnostics — works on ANY device with no Play Services / Firebase / adb needed. Shows the
@@ -58,7 +79,6 @@ fun DiagnosticsScreen(
     var crash by remember { mutableStateOf(d.lastCrashReport()) }
     val env = remember { d.environmentReport() }
 
-    // Build the full text as lines so a TV D-pad scrolls the LazyColumn naturally.
     val lines = remember(crash) {
         buildList {
             add("=== ENVIRONMENT ===")
@@ -70,9 +90,31 @@ fun DiagnosticsScreen(
         }
     }
 
-    Column(modifier = modifier.fillMaxSize().background(Brand.Background)) {
+    // Arrow keys only move focus and the report is plain text, so the list takes focus itself and turns
+    // UP/DOWN into scrolling. At either end the key is passed on, so UP at the top reaches the buttons.
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val reportFocus = remember { FocusRequester() }
+    val interaction = remember { MutableInteractionSource() }
+    val reportFocused = interaction.collectIsFocusedAsState()
+    LaunchedEffect(Unit) {
+        if (!viewModel.isTv) return@LaunchedEffect
+        repeat(12) {
+            delay(40)
+            runCatching { reportFocus.requestFocus() }
+            if (reportFocused.value) return@LaunchedEffect
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Brand.Background)
+            // TV panels crop the outer edge; phones already get their insets from the app shell.
+            .then(if (viewModel.isTv) Modifier.padding(horizontal = 48.dp, vertical = 27.dp) else Modifier),
+    ) {
         Row(
-            modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack) {
@@ -89,7 +131,29 @@ fun DiagnosticsScreen(
         }
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .focusRequester(reportFocus)
+                .onKeyEvent { event ->
+                    val page = listState.layoutInfo.viewportSize.height * 0.8f
+                    val step = when (event.key) {
+                        Key.DirectionDown -> if (listState.canScrollForward) page else 0f
+                        Key.DirectionUp -> if (listState.canScrollBackward) -page else 0f
+                        else -> 0f
+                    }
+                    if (step == 0f) return@onKeyEvent false
+                    if (event.type == KeyEventType.KeyDown) scope.launch { listState.animateScrollBy(step) }
+                    true
+                }
+                .focusable(interactionSource = interaction)
+                .drawWithContent {
+                    drawContent()
+                    if (viewModel.isTv && reportFocused.value) {
+                        drawRect(color = Brand.Violet, style = Stroke(width = 2.dp.toPx()))
+                    }
+                }
+                .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             items(lines) { line ->
