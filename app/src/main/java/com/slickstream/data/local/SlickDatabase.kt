@@ -18,6 +18,7 @@ import com.slickstream.data.local.entity.WatchHistoryEntity
     entities = [
         FavoriteEntity::class, WatchHistoryEntity::class, ProfileEntity::class, DownloadEntity::class,
         com.slickstream.data.local.entity.SourceStatusEntity::class,
+        com.slickstream.data.local.entity.SyncTombstoneEntity::class,
     ],
     // v3: multi-profile — favorites/watch_history scoped by profileId + a profiles table.
     // v4: profiles gain an avatarIndex (pickable emoji avatar) — migrated in place (see MIGRATION_3_4)
@@ -30,7 +31,9 @@ import com.slickstream.data.local.entity.WatchHistoryEntity
     //     titles with nothing to play — MIGRATION_7_8 (additive CREATE TABLE).
     // v9: source_status.camOnly — is EVERY playable release a CAM/TS cinema-rip, so cards can badge
     //     "CAM" — MIGRATION_8_9 (additive column).
-    version = 9,
+    // v10: sync_tombstones (deletions travel between devices), genreIds on favourites/history (the
+    //     personalised row had no genres to work from), and per-profile sort indices — MIGRATION_9_10.
+    version = 10,
     exportSchema = false,
 )
 @TypeConverters(MediaTypeConverter::class)
@@ -40,6 +43,8 @@ abstract class SlickDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao
     abstract fun downloadDao(): DownloadDao
     abstract fun sourceStatusDao(): com.slickstream.data.local.dao.SourceStatusDao
+
+    abstract fun syncDao(): com.slickstream.data.local.dao.SyncDao
 
     companion object {
         const val NAME = "slickstream.db"
@@ -100,6 +105,26 @@ abstract class SlickDatabase : RoomDatabase() {
         val MIGRATION_8_9 = object : Migration(8, 9) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE source_status ADD COLUMN camOnly INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS sync_tombstones (kind TEXT NOT NULL, docKey TEXT NOT NULL, " +
+                        "profileId TEXT NOT NULL, deletedAt INTEGER NOT NULL, mergedInto TEXT, " +
+                        "PRIMARY KEY(kind, docKey))",
+                )
+                db.execSQL("ALTER TABLE favorites ADD COLUMN genreIds TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE watch_history ADD COLUMN genreIds TEXT NOT NULL DEFAULT ''")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_favorites_profileId_addedAt " +
+                        "ON favorites (profileId, addedAt)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_watch_history_profileId_updatedAt " +
+                        "ON watch_history (profileId, updatedAt)",
+                )
             }
         }
     }

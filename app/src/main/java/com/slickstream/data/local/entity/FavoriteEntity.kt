@@ -10,7 +10,11 @@ import com.slickstream.core.model.MediaType
  * without a network round-trip. Composite primary key = (id, mediaType, profileId) so each
  * profile has its own favourites.
  */
-@Entity(tableName = "favorites", primaryKeys = ["id", "mediaType", "profileId"])
+@Entity(
+    tableName = "favorites",
+    primaryKeys = ["id", "mediaType", "profileId"],
+    indices = [androidx.room.Index("profileId", "addedAt")],
+)
 data class FavoriteEntity(
     val id: Int,
     val mediaType: MediaType,
@@ -23,6 +27,8 @@ data class FavoriteEntity(
     val imdbId: String?,
     val addedAt: Long,
     val profileId: String,
+    /** Comma-separated TMDB genre ids; feeds the personalised Home row. */
+    @androidx.room.ColumnInfo(defaultValue = "") val genreIds: String = "",
 ) {
     fun toMediaItem(): MediaItem = MediaItem(
         id = id,
@@ -34,6 +40,7 @@ data class FavoriteEntity(
         voteAverage = voteAverage,
         releaseDate = releaseDate,
         imdbId = imdbId,
+        genreIds = genreIds.split(',').mapNotNull { it.toIntOrNull() },
     )
 
     fun toFavoriteItem(): FavoriteItem = FavoriteItem(
@@ -54,6 +61,7 @@ data class FavoriteEntity(
             imdbId = item.imdbId,
             addedAt = addedAt,
             profileId = profileId,
+            genreIds = item.genreIds.joinToString(","),
         )
     }
 }

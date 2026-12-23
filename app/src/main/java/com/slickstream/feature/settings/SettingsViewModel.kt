@@ -35,6 +35,7 @@ class SettingsViewModel @Inject constructor(
     private val repo: SettingsRepository,
     private val torrentStreamer: TorrentStreamer,
     private val firebaseSync: FirebaseSync,
+    private val syncCoordinator: com.slickstream.data.sync.LibrarySyncCoordinator,
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = repo.settings.stateIn(
@@ -53,7 +54,9 @@ class SettingsViewModel @Inject constructor(
     /** Run the live sync self-test (auth + Firestore round-trip) and surface the human-readable result. */
     fun testSync() {
         _syncDiagnostic.value = "Testing cloud sync…"
-        viewModelScope.launch { _syncDiagnostic.value = firebaseSync.diagnose() }
+        viewModelScope.launch { 
+            _syncDiagnostic.value = firebaseSync.diagnose() + "\n\n" + syncCoordinator.status()
+        }
     }
 
     fun dismissSyncDiagnostic() { _syncDiagnostic.value = null }

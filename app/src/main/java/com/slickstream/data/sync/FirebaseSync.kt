@@ -5,14 +5,14 @@ import android.util.Log
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
-import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.ListenerRegistration
-import com.slickstream.core.model.MediaItem
-import com.slickstream.core.model.MediaType
-import com.slickstream.core.model.PlaybackProgress
-import com.slickstream.core.model.Profile
+import com.google.firebase.firestore.MetadataChanges
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -23,12 +23,7 @@ import javax.inject.Singleton
  * Firebase isn't configured (no google-services.json) or the user is signed out, every call is a
  * safe no-op and the app stays local-only.
  *
- * Layout:  users/{uid}/profiles/{profileId}
- *          users/{uid}/favorites/{profileId__TYPE_id}
- *          users/{uid}/history/{profileId__TYPE_mediaId_season_episode}
- *
- * Every favourite/history doc carries a "profileId" field so a device pulling them can re-attach
- * each item to its ORIGIN profile (never the receiving device's active profile).
+ * The library itself is mirrored by [LibraryMirror] through [libraryCloud].
  */
 @Singleton
 class FirebaseSync @Inject constructor(
@@ -167,153 +162,12 @@ class FirebaseSync @Inject constructor(
         runCatching { db?.collection(PAIRING)?.document(code)?.delete()?.await() }
     }
 
-    // --- Profiles -----------------------------------------------------------
+    // --- Library (profiles, favourites, history) ------------------------------
 
-    fun pushProfile(p: Profile) {
-        val col = profileCol() ?: return
-        runCatching { col.document(p.id).set(p.toMap()) }
-    }
-
-    suspend fun pushProfileNow(p: Profile) {
-        val col = profileCol() ?: return
-        runCatching { col.document(p.id).set(p.toMap()).await() }
-    }
-
-    fun removeProfile(id: String) {
-        val col = profileCol() ?: return
-        runCatching { col.document(id).delete() }
-    }
-
-    /**
-     * Move every favourite + history doc from [fromId] to [toId] IN THE CLOUD (idempotent), then delete
-     * the orphaned source docs. Called when reconciling two divergent profile ids for the same person so
-     * the loser's cloud favourites land under the canonical id instead of re-pulling as orphans/dupes.
-     */
-    suspend fun reassignProfileDocs(fromId: String, toId: String) {
-        if (fromId == toId) return
-        favCol()?.let { col ->
-            runCatching {
-                col.whereEqualTo("profileId", fromId).get().await().documents.forEach { d ->
-                    val data = d.data ?: return@forEach
-                    val media = data.toMediaItem() ?: return@forEach
-                    col.document(favKey(toId, media.mediaType, media.id))
-                        .set(data + ("profileId" to toId)).await()
-                    runCatching { d.reference.delete().await() }
-                }
-            }.onFailure { Log.w(TAG, "reassign favourites $fromId->$toId failed", it) }
-        }
-        histCol()?.let { col ->
-            runCatching {
-                col.whereEqualTo("profileId", fromId).get().await().documents.forEach { d ->
-                    val data = d.data ?: return@forEach
-                    val progress = data.toPlaybackProgress() ?: return@forEach
-                    col.document(histKey(toId, progress))
-                        .set(data + ("profileId" to toId)).await()
-                    runCatching { d.reference.delete().await() }
-                }
-            }.onFailure { Log.w(TAG, "reassign history $fromId->$toId failed", it) }
-        }
-    }
-
-    suspend fun pullProfiles(): List<Profile> {
-        val col = profileCol() ?: return emptyList()
-        return runCatching {
-            col.get().await().documents.mapNotNull { it.data?.toProfile() }
-        }.getOrDefault(emptyList())
-    }
-
-    /** Live listener that surfaces profiles created/edited on other devices. */
-    fun listenProfiles(onItem: (Profile) -> Unit): ListenerRegistration? {
-        val col = profileCol() ?: return null
-        return col.addSnapshotListener { snap, _ ->
-            snap?.documents?.forEach { d -> d.data?.toProfile()?.let(onItem) }
-        }
-    }
-
-    // --- Favourites ---------------------------------------------------------
-
-    suspend fun pushFavorite(profileId: String, item: MediaItem) {
-        val col = favCol() ?: return
-        runCatching {
-            col.document(favKey(profileId, item.mediaType, item.id))
-                .set(item.toMap() + ("profileId" to profileId))
-                .await()
-        }
-    }
-
-    suspend fun removeFavorite(profileId: String, id: Int, type: MediaType) {
-        val col = favCol() ?: return
-        runCatching { col.document(favKey(profileId, type, id)).delete().await() }
-    }
-
-    /** Pulls (profileId, item) pairs so each favourite re-attaches to its origin profile. */
-    suspend fun pullFavorites(): List<Pair<String, MediaItem>> {
-        val col = favCol() ?: return emptyList()
-        return runCatching {
-            col.get().await().documents.mapNotNull { d ->
-                val data = d.data ?: return@mapNotNull null
-                val pid = data["profileId"] as? String ?: return@mapNotNull null
-                val media = data.toMediaItem() ?: return@mapNotNull null
-                pid to media
-            }
-        }.getOrDefault(emptyList())
-    }
-
-    /** Live listener: favourites added on other devices, with their origin profileId (additive). */
-    fun listenFavorites(onItem: (String, MediaItem) -> Unit): ListenerRegistration? {
-        val col = favCol() ?: return null
-        return col.addSnapshotListener { snap, _ ->
-            snap?.documents?.forEach { d ->
-                val data = d.data ?: return@forEach
-                val pid = data["profileId"] as? String ?: return@forEach
-                data.toMediaItem()?.let { onItem(pid, it) }
-            }
-        }
-    }
-
-    // --- History ------------------------------------------------------------
-
-    /** @return true only after Firestore accepts the write, so the coordinator can retry failures. */
-    suspend fun pushHistory(profileId: String, item: MediaItem, progress: PlaybackProgress): Boolean {
-        val col = histCol() ?: return false
-        return runCatching {
-            col.document(histKey(profileId, progress))
-                .set(item.toMap() + progress.toMap() + ("profileId" to profileId))
-                .await()
-            true
-        }.getOrDefault(false)
-    }
-
-    /** Pulls (profileId, item, progress) triples so each row re-attaches to its origin profile. */
-    suspend fun pullHistory(): List<Triple<String, MediaItem, PlaybackProgress>> {
-        val col = histCol() ?: return emptyList()
-        return runCatching {
-            col.get().await().documents.mapNotNull { d ->
-                val data = d.data ?: return@mapNotNull null
-                val pid = data["profileId"] as? String ?: return@mapNotNull null
-                val media = data.toMediaItem() ?: return@mapNotNull null
-                val progress = data.toPlaybackProgress() ?: return@mapNotNull null
-                Triple(pid, media, progress)
-            }
-        }.getOrDefault(emptyList())
-    }
-
-    /** Live listener: newer episode progress written by another device, with its origin profile. */
-    fun listenHistory(onItem: (String, MediaItem, PlaybackProgress) -> Unit): ListenerRegistration? {
-        val col = histCol() ?: return null
-        return col.addSnapshotListener { snap, _ ->
-            // Only decode changed documents after the initial snapshot. Iterating snap.documents here
-            // would re-read the user's ENTIRE watch history on every 15-second progress update.
-            snap?.documentChanges?.forEach { change ->
-                if (change.type == DocumentChange.Type.REMOVED) return@forEach
-                val d = change.document
-                val data = d.data ?: return@forEach
-                val pid = data["profileId"] as? String ?: return@forEach
-                val media = data.toMediaItem() ?: return@forEach
-                val progress = data.toPlaybackProgress() ?: return@forEach
-                onItem(pid, media, progress)
-            }
-        }
+    /** The library mirror for the signed-in account, or null when signed out / not configured. */
+    fun libraryCloud(): SyncCloud? {
+        val user = db?.collection("users")?.document(uid() ?: return null) ?: return null
+        return FirestoreCloud { kind -> user.collection(kind.collection) }
     }
 
     // --- Settings (account-level, device-agnostic) --------------------------
@@ -321,122 +175,27 @@ class FirebaseSync @Inject constructor(
     // size, up-next thresholds, density). Screen calibration + cache size are per-device and are NOT
     // synced — the coordinator simply never puts them in the map. "updatedAt" drives last-write-wins.
 
-    suspend fun pushSettings(map: Map<String, Any?>) {
+    /** Queue the settings doc. Doesn't wait for the server (that would hang while offline). */
+    fun pushSettings(map: Map<String, Any?>) {
         val doc = settingsDoc() ?: return
-        runCatching { doc.set(map).await() }
+        doc.set(map).addOnFailureListener { Log.w(TAG, "settings push rejected", it) }
     }
 
-    suspend fun pullSettings(): Map<String, Any?>? {
-        val doc = settingsDoc() ?: return null
-        return runCatching {
-            val snap = doc.get().await()
-            if (snap.exists()) snap.data else null
-        }.getOrNull()
-    }
-
-    /** Live listener: settings changed on another device (whole-doc, last-write-wins). */
-    fun listenSettings(onChange: (Map<String, Any?>) -> Unit): ListenerRegistration? {
-        val doc = settingsDoc() ?: return null
-        return doc.addSnapshotListener { snap, _ ->
-            if (snap != null && snap.exists()) snap.data?.let(onChange)
+    /** The cloud settings doc: first emission is its current state (null = none exists yet) as
+     *  confirmed by the SERVER, then every change. Fails if the subscription dies. */
+    fun settingsChanges(): Flow<Map<String, Any?>?> = callbackFlow {
+        val doc = settingsDoc() ?: run { close(); return@callbackFlow }
+        val registration = doc.addSnapshotListener(MetadataChanges.INCLUDE) { snap, error ->
+            if (error != null) close(error)
+            else if (snap != null && !snap.metadata.isFromCache) trySend(snap.data)
         }
-    }
+        awaitClose { registration.remove() }
+    }.buffer(Channel.CONFLATED)
 
     // --- helpers ------------------------------------------------------------
 
     private fun settingsDoc() =
         uid()?.let { db?.collection("users")?.document(it)?.collection("meta")?.document("settings") }
-
-    private fun profileCol() = uid()?.let { db?.collection("users")?.document(it)?.collection("profiles") }
-    private fun favCol() = uid()?.let { db?.collection("users")?.document(it)?.collection("favorites") }
-    private fun histCol() = uid()?.let { db?.collection("users")?.document(it)?.collection("history") }
-
-    private fun favKey(profileId: String, type: MediaType, id: Int) = "${profileId}__${type.name}_$id"
-    private fun histKey(profileId: String, p: PlaybackProgress) =
-        "${profileId}__${p.mediaType.name}_${p.mediaId}_${p.season ?: -1}_${p.episode ?: -1}"
-
-    private fun Profile.toMap(): Map<String, Any?> = mapOf(
-        "id" to id,
-        "name" to name,
-        "isKids" to isKids,
-        "colorIndex" to colorIndex,
-        "avatarIndex" to avatarIndex,
-        "createdAt" to createdAt,
-        "updatedAt" to updatedAt,
-    )
-
-    private fun Map<String, Any?>.toProfile(): Profile? {
-        val id = this["id"] as? String ?: return null
-        val createdAt = (this["createdAt"] as? Number)?.toLong() ?: 0L
-        return Profile(
-            id = id,
-            name = this["name"] as? String ?: "",
-            isKids = this["isKids"] as? Boolean ?: false,
-            colorIndex = (this["colorIndex"] as? Number)?.toInt() ?: 0,
-            avatarIndex = (this["avatarIndex"] as? Number)?.toInt() ?: 0,
-            createdAt = createdAt,
-            // Older docs (pre-updatedAt) fall back to createdAt so they never win over a real edit.
-            updatedAt = (this["updatedAt"] as? Number)?.toLong() ?: createdAt,
-        )
-    }
-
-    private fun MediaItem.toMap(): Map<String, Any?> = mapOf(
-        "id" to id,
-        "mediaType" to mediaType.name,
-        "title" to title,
-        "overview" to overview,
-        "posterUrl" to posterUrl,
-        "backdropUrl" to backdropUrl,
-        "voteAverage" to voteAverage,
-        "releaseDate" to releaseDate,
-        "genreIds" to genreIds,
-        "imdbId" to imdbId,
-        "addedAt" to System.currentTimeMillis(),
-    )
-
-    private fun Map<String, Any?>.toMediaItem(): MediaItem? {
-        val id = (this["id"] as? Number)?.toInt() ?: return null
-        val type = (this["mediaType"] as? String)?.let { runCatching { MediaType.valueOf(it) }.getOrNull() } ?: return null
-        return MediaItem(
-            id = id,
-            mediaType = type,
-            title = this["title"] as? String ?: "",
-            overview = this["overview"] as? String ?: "",
-            posterUrl = this["posterUrl"] as? String,
-            backdropUrl = this["backdropUrl"] as? String,
-            voteAverage = (this["voteAverage"] as? Number)?.toDouble() ?: 0.0,
-            releaseDate = this["releaseDate"] as? String,
-            genreIds = (this["genreIds"] as? List<*>)?.mapNotNull { (it as? Number)?.toInt() } ?: emptyList(),
-            imdbId = this["imdbId"] as? String,
-        )
-    }
-
-    // Progress fields use distinct keys ("mt"/"mediaId") so they don't collide with the media map.
-    private fun PlaybackProgress.toMap(): Map<String, Any?> = mapOf(
-        "mediaId" to mediaId,
-        "mt" to mediaType.name,
-        "season" to season,
-        "episode" to episode,
-        "positionMs" to positionMs,
-        "durationMs" to durationMs,
-        "updatedAt" to updatedAt,
-        "infoHash" to infoHash,
-    )
-
-    private fun Map<String, Any?>.toPlaybackProgress(): PlaybackProgress? {
-        val mediaId = (this["mediaId"] as? Number)?.toInt() ?: return null
-        val type = (this["mt"] as? String)?.let { runCatching { MediaType.valueOf(it) }.getOrNull() } ?: return null
-        return PlaybackProgress(
-            mediaId = mediaId,
-            mediaType = type,
-            season = (this["season"] as? Number)?.toInt(),
-            episode = (this["episode"] as? Number)?.toInt(),
-            positionMs = (this["positionMs"] as? Number)?.toLong() ?: 0L,
-            durationMs = (this["durationMs"] as? Number)?.toLong() ?: 0L,
-            updatedAt = (this["updatedAt"] as? Number)?.toLong() ?: 0L,
-            infoHash = this["infoHash"] as? String,
-        )
-    }
 
     private companion object {
         const val TAG = "FirebaseSync"
