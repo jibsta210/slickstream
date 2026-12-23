@@ -365,6 +365,8 @@ class PlayerViewModel @Inject constructor(
     /** Reading the saved position before the resume seek; the player's own position is meaningless then. */
     private var resumeSeekJob: Job? = null
     private var resumeSeekPending = false
+    /** Where the next ExoPlayer opens. Opening at 0 and seeking on READY decodes twice and flashes 0:00. */
+    private var openPositionMs = 0L
 
     /** The app left the screen. Every automatic start waits until it is back. */
     private var appInBackground = false
@@ -989,6 +991,7 @@ class PlayerViewModel @Inject constructor(
         hasSeekedToResume = false
         resumeSeekJob?.cancel()
         resumeSeekPending = false
+        openPositionMs = 0L
         activeInfoHash = source.infoHash
         // Attached to any subsequent Crashlytics report without exposing a title/hash/token. If a
         // native/device decoder still terminates one model, the last attempted quality + device tier
@@ -1058,8 +1061,12 @@ class PlayerViewModel @Inject constructor(
                 // No watchdog: a local file has nowhere to fail over to, and the direct startup watchdog
                 // would force a "Playback failed" Error screen if the decoder is slow to start. onPlayerError
                 // still handles a genuinely corrupt file (ExoPlayer→VLC handoff).
-                ensurePlayer(directUrl)
-                startProgressTicker()
+                directValidationJob = viewModelScope.launch {
+                    openPositionMs = resumeTarget().first
+                    if (_currentSource.value !== source) return@launch
+                    ensurePlayer(directUrl)
+                    startProgressTicker()
+                }
                 return
             }
             // Pre-play validation: a quick HEAD (fallback ranged GET) catches DEAD RD links (4xx/5xx) and
@@ -1068,11 +1075,13 @@ class PlayerViewModel @Inject constructor(
             // alternates. Lenient on ambiguous responses so a good link is never wrongly rejected.
             directValidationJob = viewModelScope.launch {
                 val valid = validateDirectUrl(directUrl, source.requestHeaders)
+                val openAt = resumeTarget().first
                 // The probe can take seconds and the buffering overlay offers "Switch source" the whole
                 // time — if the user (or a failover) moved on meanwhile, this result is for a source we
                 // abandoned: acting on it would rebind the old URL or tear down the new source.
                 if (_currentSource.value !== source) return@launch
                 if (valid) {
+                    openPositionMs = openAt
                     ensurePlayer(directUrl)
                     startProgressTicker()
                     armDirectWatchdog()
@@ -1090,7 +1099,8 @@ class PlayerViewModel @Inject constructor(
             // Where playback will actually START (a resume point, or a Start-over/failover position) as a
             // fraction of the file, so the engine buffers there first instead of the file head. Matches
             // what maybeSeekToResume will seek to; 0f for a fresh from-start play.
-            val startFraction = resumeStartFraction()
+            val (openAt, startFraction) = resumeTarget()
+            openPositionMs = openAt
             torrentStreamer.start(source, startFraction).collect { status ->
                 handleStatus(status, source)
             }
@@ -1669,7 +1679,7 @@ class PlayerViewModel @Inject constructor(
                 .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
                 .setPreferredAudioLanguage(preferredAudioCode)
                 .build()
-            existing.setMediaItem(buildMediaItem(url))
+            existing.setMediaItem(buildMediaItem(url), openPositionMs)
             existing.prepare()
             // While casting, keep the local surface paused and push the new source to the TV.
             autoPlay(existing)
@@ -1778,7 +1788,7 @@ class PlayerViewModel @Inject constructor(
                 trackSelectionParameters = trackSelectionParameters.buildUpon()
                     .setPreferredAudioLanguage(preferredAudioCode)
                     .build()
-                setMediaItem(buildMediaItem(url))
+                setMediaItem(buildMediaItem(url), openPositionMs)
                 prepare()
                 autoPlay(this)
             }
@@ -2914,10 +2924,10 @@ class PlayerViewModel @Inject constructor(
         if (_isCasting.value && !_castConverting.value) retryCastWithConversion(castGeneration)
     }
 
-    /** Fraction of the file (0f..1f) where playback will actually START — the resume point, a Start-over
-     *  position, or a failover's saved position — so the engine buffers THERE first instead of the file
-     *  head. Mirrors [maybeSeekToResume]'s target. 0f for a fresh from-start play (nothing to skip to). */
-    private suspend fun resumeStartFraction(): Float {
+    /** Where playback will actually START — the resume point, a Start-over position, or a failover's saved
+     *  position — in ms and as a fraction of the file (0f..1f), so the player opens and the engine buffers
+     *  THERE instead of at the head. Mirrors [maybeSeekToResume]'s target; zeros for a from-start play. */
+    private suspend fun resumeTarget(): Pair<Long, Float> {
         val saved = runCatching {
             libraryRepository.getProgress(mediaId, mediaType, currentSeason, currentEpisode)
         }.getOrNull()
@@ -2925,8 +2935,9 @@ class PlayerViewModel @Inject constructor(
         val posMs = startOverSessionPositionMs
             ?: saved?.takeIf { !it.isFinished && it.positionMs > 0 }?.positionMs
             ?: 0L
-        if (posMs <= 0L || durationMs <= 0L) return 0f
-        return (posMs.toFloat() / durationMs).coerceIn(0f, 0.98f)
+        if (posMs <= 0L) return 0L to 0f
+        if (durationMs <= 0L) return posMs to 0f
+        return posMs to (posMs.toFloat() / durationMs).coerceIn(0f, 0.98f)
     }
 
     /** The resume seek for this source has been made (or found unnecessary). */
@@ -2939,17 +2950,22 @@ class PlayerViewModel @Inject constructor(
         // before any source switch, so later failovers resume the new session without ever consulting
         // the stale pre-Start-over database position.
         startOverSessionPositionMs?.let { sessionPosition ->
-            if (sessionPosition > 0L) player.seekTo(sessionPosition) else player.seekTo(0L)
+            seekUnlessThere(player, sessionPosition.coerceAtLeast(0L))
             return
         }
         resumeSeekPending = true
         resumeSeekJob = viewModelScope.launch {
             val saved = libraryRepository.getProgress(mediaId, mediaType, currentSeason, currentEpisode)
             if (saved != null && !saved.isFinished && saved.positionMs > 0) {
-                player.seekTo(saved.positionMs)
+                seekUnlessThere(player, saved.positionMs)
             }
             resumeSeekPending = false
         }
+    }
+
+    /** A player that already opened at [positionMs] must not throw its buffer away to seek there again. */
+    private fun seekUnlessThere(player: Player, positionMs: Long) {
+        if (kotlin.math.abs(player.currentPosition - positionMs) > RESUME_TOLERANCE_MS) player.seekTo(positionMs)
     }
 
     /**
@@ -3765,6 +3781,9 @@ class PlayerViewModel @Inject constructor(
         /** A direct (RD) source whose media duration is under this is a fake/sample (a few-second spam
          *  file), not a real movie/episode — fail over instead of playing it. */
         const val MIN_DIRECT_DURATION_MS = 120_000L
+
+        /** Closer than this to the saved position counts as already there. */
+        const val RESUME_TOLERANCE_MS = 2_000L
         /** A direct link whose real file (Content-Length) is under this is a fake/sample, not a movie —
          *  rejected by the pre-play HEAD check before the player is even committed. */
         const val MIN_DIRECT_FILE_BYTES = 3L * 1024 * 1024

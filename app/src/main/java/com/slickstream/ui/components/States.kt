@@ -24,22 +24,38 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.slickstream.ui.theme.Brand
+import kotlinx.coroutines.delay
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 
-/** Centered indeterminate loader. Fills whatever box it is placed in. */
+/** Centered indeterminate loader. Fills whatever box it is placed in. Appears only if the wait is long
+ *  enough to notice: content that is nearly ready shouldn't be preceded by a flash of spinner. */
 @Composable
 fun LoadingState(modifier: Modifier = Modifier) {
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(SPINNER_DELAY_MS)
+        visible = true
+    }
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.Center,
     ) {
-        CircularProgressIndicator(
-            color = Brand.Violet,
-            trackColor = Brand.SurfaceVariant,
-            strokeWidth = 3.dp,
-            modifier = Modifier.size(40.dp),
-        )
+        if (visible) {
+            CircularProgressIndicator(
+                color = Brand.Violet,
+                trackColor = Brand.SurfaceVariant,
+                strokeWidth = 3.dp,
+                modifier = Modifier.size(40.dp),
+            )
+        }
     }
 }
+
+private const val SPINNER_DELAY_MS = 350L
 
 /**
  * A friendly empty/error state with a message and a primary retry button.

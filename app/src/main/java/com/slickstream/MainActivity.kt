@@ -12,6 +12,7 @@ import android.util.Rational
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Box
@@ -186,7 +187,9 @@ class MainActivity : ComponentActivity() {
             delay(SETTINGS_WAIT_MS)
             loadedSettings.compareAndSet(null, AppSettings())
         }
-        enableEdgeToEdge()
+        // The app is always dark, so its bars need light icons even when the phone is in light mode.
+        val bars = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         applyTvImmersiveIfNeeded()
         // Resume cross-device sync on EVERY cold launch. restoreSession() -> onSignedIn() attaches the
         // favourite/history/profile/settings push + listeners, but it was only ever triggered when the
