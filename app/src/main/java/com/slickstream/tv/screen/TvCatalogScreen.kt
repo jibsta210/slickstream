@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -17,7 +18,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -37,8 +38,13 @@ import com.slickstream.feature.home.MediaRowUi
 import com.slickstream.tv.components.ConsumeOnResume
 import com.slickstream.tv.components.TvFocusTicket
 import com.slickstream.tv.components.TvMediaRow
+import com.slickstream.tv.components.bringItemIntoComposition
 import com.slickstream.tv.components.rememberTvFocusTicket
+import com.slickstream.tv.components.tvFocusAnchor
 import com.slickstream.ui.theme.Brand
+
+/** The category chips' identity in the focus re-entry ticket. */
+private const val ROW_CHIPS = "@chips"
 
 /**
  * Android TV Movies / TV catalog. Mirrors [TvHomeScreen] (featured carousel + category rows),
@@ -70,7 +76,8 @@ fun TvCatalogScreen(
             TvErrorRetry(message = state.errorMessage!!, onRetry = viewModel::retry, modifier = modifier)
         state.isEmpty -> TvCenteredMessage("Nothing to show right now.", modifier)
         else -> CatalogContent(
-            state, categories, onMediaClick, onPlayClick, onCategoryClick, focusTicket, modifier,
+            state, categories, onMediaClick, onPlayClick, onCategoryClick, focusTicket,
+            modifier.onFocusChanged { viewModel.onContentFocusChanged(it.hasFocus) },
         )
     }
 }
@@ -87,18 +94,11 @@ private fun CatalogContent(
     modifier: Modifier = Modifier,
 ) {
     val carouselItems: List<MediaItem> = remember(state.rows, state.featured) {
-        state.rows.firstOrNull { it.title.startsWith("Trending") }?.items
-            ?.filter { !it.backdropUrl.isNullOrBlank() }
-            ?.take(8)
-            ?: listOfNotNull(state.featured)
+        heroItems(state.rows, state.featured)
     }
 
-    // The hero Play button keeps a focus requester (so RIGHT from the nav rail lands on it) but we do
-    // NOT auto-grab focus: the old LaunchedEffect re-fired whenever the rows reloaded (carouselItems
-    // changed), yanking focus back to the hero while the user was browsing further down. Focus arrives
-    // naturally from the nav rail.
-    val heroPlayFocus = remember { FocusRequester() }
-
+    // The hero does NOT auto-grab focus on a fresh entry: the old LaunchedEffect re-fired whenever the
+    // rows reloaded, yanking focus back to the hero while the user was browsing further down.
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(26.dp),
@@ -107,12 +107,21 @@ private fun CatalogContent(
     ) {
         if (carouselItems.isNotEmpty()) {
             item(key = "featured-carousel") {
-                FeaturedCarousel(items = carouselItems, onPlay = onPlayClick, onDetails = onMediaClick, playFocus = heroPlayFocus)
+                FeaturedCarousel(
+                    items = carouselItems,
+                    onPlay = onPlayClick,
+                    onDetails = onMediaClick,
+                    focusTicket = focusTicket,
+                )
             }
         }
         if (categories.isNotEmpty()) {
             item(key = "categories") {
-                TvCategoryChipRow(categories = categories, onCategoryClick = onCategoryClick)
+                TvCategoryChipRow(
+                    categories = categories,
+                    onCategoryClick = onCategoryClick,
+                    focusTicket = focusTicket,
+                )
             }
         }
         itemsIndexed(state.rows, key = { _, row -> row.title }) { _, row: MediaRowUi ->
@@ -133,15 +142,35 @@ private fun CatalogContent(
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun TvCategoryChipRow(categories: List<Genre>, onCategoryClick: (Int, String) -> Unit) {
+private fun TvCategoryChipRow(
+    categories: List<Genre>,
+    onCategoryClick: (Int, String) -> Unit,
+    focusTicket: TvFocusTicket,
+) {
+    // Back from a category: focus the chip it was opened from.
+    val listState = rememberLazyListState()
+    val pendingChip = focusTicket.pendingItemFor(ROW_CHIPS)
+    LaunchedEffect(Unit) {
+        val index = categories.indexOfFirst { it.id.toString() == pendingChip }
+        if (index < 0 || !focusTicket.claim()) return@LaunchedEffect
+        listState.bringItemIntoComposition(index)
+        focusTicket.anchor.requestUntilFocused()
+    }
     LazyRow(
+        state = listState,
         contentPadding = PaddingValues(horizontal = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         items(items = categories, key = { it.id }) { genre ->
             val shape = RoundedCornerShape(50)
             Surface(
-                onClick = { onCategoryClick(genre.id, genre.name) },
+                onClick = {
+                    focusTicket.record(ROW_CHIPS, genre.id.toString())
+                    onCategoryClick(genre.id, genre.name)
+                },
+                modifier = Modifier.tvFocusAnchor(
+                    focusTicket.anchor.takeIf { genre.id.toString() == pendingChip },
+                ),
                 shape = ClickableSurfaceDefaults.shape(shape = shape),
                 colors = ClickableSurfaceDefaults.colors(
                     containerColor = Brand.SurfaceVariant,

@@ -76,6 +76,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -130,10 +132,6 @@ fun PlayerScreen(
     val castMuted by viewModel.castMuted.collectAsState()
     val castError by viewModel.castError.collectAsState()
 
-    // Keep the device awake while playing/loading (not when paused/idle) — replaces the always-on
-    // PlayerView flag and covers the libVLC fallback too. Casting plays on the TV, so don't hold the
-    // phone awake then.
-    KeepScreenOn(enabled = !isCasting && (uiState is PlayerUiState.Playing || uiState is PlayerUiState.Buffering))
     val sources by viewModel.sources.collectAsState()
     val currentSource by viewModel.currentSource.collectAsState()
     val title by viewModel.title.collectAsState()
@@ -155,6 +153,32 @@ fun PlayerScreen(
     val upNext by viewModel.upNextEpisode.collectAsState()
     val endThresholds by viewModel.endThresholds.collectAsState()
     val context = LocalContext.current
+
+    // uiState stays Playing while paused, so the player itself has to say whether it is running.
+    var isPlaying by remember { mutableStateOf(false) }
+    DisposableEffect(player) {
+        val p = player
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) { isPlaying = playing }
+        }
+        p?.addListener(listener)
+        isPlaying = p?.isPlaying == true
+        onDispose { p?.removeListener(listener) }
+    }
+
+    // Keep the device awake while playing/loading (not when paused/idle) — replaces the always-on
+    // PlayerView flag and covers the libVLC fallback too. Casting plays on the TV, so don't hold the
+    // phone awake then.
+    KeepScreenOn(
+        enabled = !isCasting &&
+            (isPlaying || uiState is PlayerUiState.Buffering || rebuffering != null),
+    )
+
+    // Pause when off screen. Picture-in-picture is only paused, not stopped, so it plays on.
+    LifecycleStartEffect(viewModel) {
+        viewModel.onForegrounded()
+        onStopOrDispose { viewModel.onBackgrounded() }
+    }
 
     // Scrub-preview: the ms position the user is dragging the built-in time bar to (null = not
     // scrubbing). Fed by a TimeBar.OnScrubListener attached to ExoPlayer's DefaultTimeBar below.

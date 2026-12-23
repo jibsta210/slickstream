@@ -8,6 +8,7 @@ import com.slickstream.core.repository.CatalogRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,14 +28,17 @@ data class SearchUiState(
     val results: List<MediaItem> = emptyList(),
     val isLoading: Boolean = false,
     val errorMessage: String? = null,
+    /** The query [results] belong to; null until a search has finished. */
+    val searchedQuery: String? = null,
 ) {
-    /** True once a real query has been entered and a search has settled with nothing to show. */
+    /** True once a search for the CURRENT text has finished with nothing to show. */
     val isEmpty: Boolean
-        get() = !isLoading && errorMessage == null && results.isEmpty() && query.isNotBlank()
+        get() = !isLoading && errorMessage == null && results.isEmpty() &&
+            searchedQuery != null && searchedQuery == query.trim()
 
-    /** True before the user has typed/said anything — drives the "Tap the mic" prompt. */
+    /** True while there is nothing to report yet (no text, or text not searched) — drives the prompt. */
     val isIdle: Boolean
-        get() = query.isBlank() && results.isEmpty() && !isLoading && errorMessage == null
+        get() = results.isEmpty() && !isLoading && errorMessage == null && !isEmpty
 }
 
 @OptIn(FlowPreview::class)
@@ -54,6 +58,9 @@ class SearchViewModel @Inject constructor(
     private val queryFlow = MutableStateFlow("")
     private var searchJob: Job? = null
 
+    /** The query being searched, or the last one that finished without an error. */
+    private var activeQuery: String? = null
+
     init {
         observeQueryDebounced()
         observeVoiceTranscripts()
@@ -66,7 +73,12 @@ class SearchViewModel @Inject constructor(
             .drop(1)
             .onEach {
                 val q = _uiState.value.query.trim()
-                if (q.isBlank()) clear() else runSearch(q)
+                if (q.isBlank()) {
+                    clear()
+                } else {
+                    _uiState.value = _uiState.value.copy(results = emptyList(), searchedQuery = null)
+                    runSearch(q, force = true)
+                }
             }
             .launchIn(viewModelScope)
     }
@@ -85,6 +97,7 @@ class SearchViewModel @Inject constructor(
     /** Clear the field and results. */
     fun clear() {
         searchJob?.cancel()
+        activeQuery = null
         queryFlow.value = ""
         _uiState.value = SearchUiState()
     }
@@ -114,8 +127,8 @@ class SearchViewModel @Inject constructor(
             queryFlow
                 .map { it.trim() }
                 .debounce(DEBOUNCE_MS)
-                .distinctUntilChanged()
-                .collectLatest { q -> runSearch(q) }
+                // No distinctUntilChanged: runSearch skips repeats itself, and it knows about failures.
+                .collect { q -> runSearch(q) }
         }
     }
 
@@ -141,39 +154,50 @@ class SearchViewModel @Inject constructor(
         }
     }
 
-    private fun runSearch(rawQuery: String) {
+    /** Search for [rawQuery] unless it is already running or on screen. [force] re-runs it regardless. */
+    private fun runSearch(rawQuery: String, force: Boolean = false) {
         val query = rawQuery.trim()
-        searchJob?.cancel()
 
         if (query.length < MIN_QUERY_LEN) {
+            searchJob?.cancel()
+            activeQuery = null
             _uiState.value = _uiState.value.copy(
                 results = emptyList(),
                 isLoading = false,
                 errorMessage = null,
+                searchedQuery = null,
             )
+            return
+        }
+
+        // submit() and voice search immediately; the debounce then delivers the same text again.
+        if (!force && query == activeQuery) return
+
+        searchJob?.cancel()
+        activeQuery = query
+        // Back to the text whose results are still showing: just drop the search that was replacing them.
+        if (!force && query == _uiState.value.searchedQuery) {
+            _uiState.value = _uiState.value.copy(isLoading = false, errorMessage = null)
             return
         }
 
         _uiState.value = _uiState.value.copy(isLoading = true, errorMessage = null)
         searchJob = viewModelScope.launch {
-            when (val result = catalogRepository.search(query)) {
-                is DataResult.Success -> {
-                    // Only commit if this is still the query the user cares about.
-                    if (query == _uiState.value.query.trim()) {
-                        _uiState.value = _uiState.value.copy(
-                            results = result.data,
-                            isLoading = false,
-                            errorMessage = null,
-                        )
-                    }
-                }
+            val result = catalogRepository.search(query)
+            ensureActive()   // replaced or cleared while the request was finishing
+            when (result) {
+                is DataResult.Success -> _uiState.value = _uiState.value.copy(
+                    results = result.data,
+                    isLoading = false,
+                    errorMessage = null,
+                    searchedQuery = query,
+                )
                 is DataResult.Error -> {
-                    if (query == _uiState.value.query.trim()) {
-                        _uiState.value = _uiState.value.copy(
-                            isLoading = false,
-                            errorMessage = result.message,
-                        )
-                    }
+                    activeQuery = null   // so the same text can be tried again
+                    _uiState.value = _uiState.value.copy(
+                        isLoading = false,
+                        errorMessage = result.message,
+                    )
                 }
             }
         }

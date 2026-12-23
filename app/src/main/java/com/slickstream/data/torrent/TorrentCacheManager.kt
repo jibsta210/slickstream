@@ -98,22 +98,21 @@ class TorrentCacheManager @Inject constructor(
     fun cacheSizeBytes(): Long = dirSize(cacheDir)
 
     /** Enforce the size budget, protecting a SET of info-hashes (the playing + prefetched ones).
-     *  Evicts LRU-first until the cache is under [maxBytes]. Returns the number of bytes freed.
+     *  Evicts LRU-first until the cache is under [maxBytes] and [reserveBytes] more would fit on disk.
+     *  Returns the number of bytes freed.
      *  (The old single-hash overload also filtered out engine.isActive() torrents — but paused-in-
      *  session partials all have valid handles, so it could never evict anything. Deleted.) */
     @Synchronized
-    fun enforceBudget(protectedHashes: Set<String>, maxBytes: Long = configuredMaxBytes): Long {
-        var total = cacheSizeBytes()
-        // Preserve breathing room for Android, databases, artwork and libtorrent writes. `usableSpace`
-        // excludes the cache's current allocation, so add it back before deriving the safe cache ceiling.
-        val usableSpace = cacheDir.usableSpace
-        val storageSafeMax = if (usableSpace > 0L) {
-            (total + usableSpace - MIN_FREE_SPACE_BYTES).coerceAtLeast(0L)
-        } else {
-            maxBytes // unavailable filesystem stat: trust the configured budget instead of panic-evicting
-        }
-        val effectiveMax = minOf(maxBytes, storageSafeMax)
-        if (total <= effectiveMax) return 0L
+    fun enforceBudget(
+        protectedHashes: Set<String>,
+        maxBytes: Long = configuredMaxBytes,
+        reserveBytes: Long = 0L,
+        /** Don't clear anything for a reservation that still wouldn't fit afterwards. */
+        onlyIfItFits: Boolean = false,
+    ): Long {
+        val total = cacheSizeBytes()
+        val usable = usableSpace()
+        if (total <= cacheCeiling(total, usable, maxBytes, reserveBytes)) return 0L
         var freed = 0L
         // NOTE: do NOT exclude engine.isActive() here. Torrents kept paused-in-session for fast resume
         // now have valid handles too (engine stop(removeFiles=false) no longer removes them), so an
@@ -124,6 +123,9 @@ class TorrentCacheManager @Inject constructor(
         val candidates = cachedTorrents()
             .filter { it !in protectedHashes && it !in pinned && !engine.isAcquiring(it) }
             .sortedBy { lastAccess(it) }
+        val hopeless = onlyIfItFits && usable != null &&
+            usable + candidates.sumOf { sizeOf(it) } < reserveBytes
+        val effectiveMax = cacheCeiling(total, usable, maxBytes, if (hopeless) 0L else reserveBytes)
         for (hash in candidates) {
             if (total - freed <= effectiveMax) break
             val before = total - freed
@@ -139,6 +141,13 @@ class TorrentCacheManager @Inject constructor(
         }
         return freed
     }
+
+    /** Free bytes on the cache's volume, or null when the filesystem can't be read. Java reports both
+     *  "full" and "unknown" as 0, and only a full disk should trigger eviction. */
+    fun usableSpace(): Long? = cacheDir.takeIf { it.totalSpace > 0L }?.usableSpace
+
+    /** Bytes of [file] physically on disk so far. */
+    fun allocatedBytes(file: File): Long = allocatedSize(file)
 
     /** Remove a single cached torrent's files + bookkeeping. Tears down the live session handle first
      *  (paused-in-session partials kept for fast resume must be removed from libtorrent before their
@@ -255,5 +264,17 @@ class TorrentCacheManager @Inject constructor(
         /** Default cache budget ~4 GB. */
         const val DEFAULT_MAX_BYTES = 4L * 1024L * 1024L * 1024L
         const val MIN_FREE_SPACE_BYTES = 512L * 1024L * 1024L
+
+        /**
+         * The most the cache may hold: the budget, or less when the disk needs it. Always leaves
+         * breathing room for Android, databases, artwork and libtorrent writes, plus [reserve] for a
+         * file about to download. [usable] excludes the cache's own [total], so it is added back. An
+         * unreadable filesystem (null) trusts the budget instead of panic-evicting.
+         */
+        internal fun cacheCeiling(total: Long, usable: Long?, budget: Long, reserve: Long): Long {
+            if (usable == null) return budget
+            val storageSafeMax = (total + usable - MIN_FREE_SPACE_BYTES - reserve).coerceAtLeast(0L)
+            return minOf(budget, storageSafeMax)
+        }
     }
 }

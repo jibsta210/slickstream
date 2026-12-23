@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -61,8 +63,16 @@ fun HeroBanner(
             contentDescription = item.title,
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(16f / 10f)
-                .align(Alignment.TopCenter),
+                .fillMaxHeight(0.78f)
+                .align(Alignment.TopCenter)
+                // Melt the art into the page instead of ending on a hard edge.
+                .drawWithCache {
+                    val fade = Brush.verticalGradient(
+                        0.55f to Color.Transparent,
+                        1.0f to Brand.Background,
+                    )
+                    onDrawWithContent { drawContent(); drawRect(fade) }
+                },
         )
 
         // Scrim: fade the bottom of the art into the app background so text reads cleanly.
@@ -183,7 +193,7 @@ private fun HeroImage(
         model = ImageRequest.Builder(context)
             .data(url)
             // Cap decode resolution to the hero's on-screen footprint.
-            .size(1080, 675)
+            .size(1080, 1123)
             .crossfade(true)
             .build(),
     )

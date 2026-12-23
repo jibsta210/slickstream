@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,16 +27,19 @@ import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -56,6 +58,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.tv.material3.Border
 import androidx.tv.material3.Button
 import androidx.tv.material3.ClickableSurfaceDefaults
@@ -72,16 +75,27 @@ import androidx.compose.ui.draw.drawWithCache
 import com.slickstream.core.model.Episode
 import com.slickstream.core.model.hasAired
 import com.slickstream.core.model.isDownloadable
+import com.slickstream.core.model.isoToday
 import com.slickstream.core.model.MediaItem
 import com.slickstream.core.model.MediaType
 import com.slickstream.core.model.Season
 import com.slickstream.feature.details.DetailsUiState
 import com.slickstream.feature.details.DetailsViewModel
+import com.slickstream.tv.components.ConsumeOnResume
+import com.slickstream.tv.components.TvFocusAnchor
+import com.slickstream.tv.components.TvFocusTicket
 import com.slickstream.tv.components.TvMediaRow
 import com.slickstream.tv.components.TvSynopsisOverlay
+import com.slickstream.tv.components.bringItemIntoComposition
+import com.slickstream.tv.components.rememberTvFocusTicket
+import com.slickstream.tv.components.rememberTvThumbnail
+import com.slickstream.tv.components.tvFocusAnchor
 import com.slickstream.ui.components.RatingBadge
 import com.slickstream.ui.theme.Brand
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Android TV details screen. Reuses [DetailsViewModel] (same TMDB-backed data as the phone
@@ -107,15 +121,28 @@ fun TvDetailsScreen(
     val downloadState by viewModel.downloadState.collectAsStateWithLifecycle()
     val seasonDownloads by viewModel.seasonDownloads.collectAsStateWithLifecycle()
 
+    // Above the loading branch: it has to be read on this destination's first composition. Only the rows
+    // record into it, so a return from the hero's own Play still lands on Play.
+    val focusTicket = rememberTvFocusTicket()
+    focusTicket.ConsumeOnResume()
+
     when {
+        state.isLoading && state.details == null && state.preview != null ->
+            TvDetailsPreview(item = state.preview!!, modifier = modifier)
         state.isLoading && state.details == null -> TvLoading(modifier)
         state.errorMessage != null && state.details == null ->
-            TvErrorRetry(message = state.errorMessage!!, onRetry = viewModel::load, modifier = modifier)
+            TvErrorRetry(
+                message = state.errorMessage!!,
+                onRetry = viewModel::load,
+                modifier = modifier,
+                requestFocus = true,
+            )
         state.details != null -> DetailsContent(
             state = state,
             isFavorite = isFavorite,
             downloadState = downloadState,
             seasonDownloads = seasonDownloads,
+            focusTicket = focusTicket,
             onPlay = onPlay,
             onStartOver = onStartOver,
             onToggleFavorite = viewModel::toggleFavorite,
@@ -132,6 +159,15 @@ fun TvDetailsScreen(
         )
     }
 }
+
+/** Row identities for the focus re-entry ticket. */
+private const val ROW_EPISODES = "@episodes"
+private const val ROW_SIMILAR = "More Like This"
+
+private fun episodeKey(episode: Episode): String = "${episode.seasonNumber}-${episode.episodeNumber}"
+
+/** How long the episode / More Like This row gets to put focus back before Play takes it instead. */
+private const val ROW_RESTORE_TIMEOUT_MS = 1_500L
 
 /**
  * An open "read the full text" request for [TvSynopsisOverlay] — the hero synopsis or an episode's.
@@ -160,6 +196,7 @@ private fun DetailsContent(
     isFavorite: Boolean,
     downloadState: com.slickstream.core.model.Download?,
     seasonDownloads: Map<Int, com.slickstream.core.model.Download>,
+    focusTicket: TvFocusTicket,
     onPlay: (MediaType, Int, Int?, Int?) -> Unit,
     onStartOver: (MediaType, Int, Int?, Int?) -> Unit,
     onToggleFavorite: () -> Unit,
@@ -218,6 +255,7 @@ private fun DetailsContent(
                 .data(item.backdropUrl ?: item.posterUrl)
                 .size(1280, 720) // hard decode ceiling so a 4K panel doesn't decode at 2x
                 .scale(Scale.FILL)
+                .crossfade(false) // a fade this size is the heaviest frame work on the screen
                 .build()
         }
         AsyncImage(
@@ -253,56 +291,85 @@ private fun DetailsContent(
                 },
         )
 
-        // Landing focus on Play makes Compose bringIntoView-scroll the list, which ate the top inset
-        // and clipped the TITLE. The hero fits the viewport, so once focus has settled we simply undo
-        // any offset WITHIN the hero item — the title keeps its margin and Play stays visible/focused.
-        val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-        androidx.compose.runtime.LaunchedEffect(item.id) {
+        // INITIAL FOCUS, decided once per visit. Details hides the rail, so something here must take it:
+        //   • back from an episode or a More Like This title: that row restores its own tile
+        //   • anything else, or a tile that no longer exists: Play
+        val listState = rememberLazyListState()
+        val playAnchor = remember { TvFocusAnchor() }
+        val heroFocused = remember { mutableStateOf(false) }
+        val listFocused = remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) {
+            if (focusTicket.isReturning) {
+                val restored = withTimeoutOrNull(ROW_RESTORE_TIMEOUT_MS) {
+                    snapshotFlow { listFocused.value }.first { it }
+                }
+                if (restored != null) return@LaunchedEffect
+                runCatching { listState.scrollToItem(0) }
+            }
+            launch { playAnchor.requestUntilFocused(attempts = 20) }
+            // Landing focus on Play makes Compose bringIntoView-scroll the list, which ate the top inset
+            // and clipped the TITLE. The hero fits the viewport, so while focus is still in it, undo any
+            // offset WITHIN the hero item. Stops as soon as the user moves on, or it would undo THEIR
+            // scroll down to the episodes.
+            var sawFocus = false
             repeat(6) {
-                kotlinx.coroutines.delay(150)
-                if (listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset > 0) {
-                    runCatching { listState.scrollToItem(0) }
+                delay(150)
+                if (heroFocused.value) {
+                    sawFocus = true
+                    if (listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset > 0) {
+                        runCatching { listState.scrollToItem(0) }
+                    }
+                } else if (sawFocus) {
+                    return@LaunchedEffect
                 }
             }
+        }
+        val onSimilarOpen: (MediaItem) -> Unit = remember(onMediaClick, focusTicket) {
+            { similar -> focusTicket.record(ROW_SIMILAR, similar); onMediaClick(similar) }
         }
 
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .onFocusChanged { listFocused.value = it.hasFocus },
             contentPadding = PaddingValues(top = heroTopInset, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(if (shortViewport) 18.dp else 28.dp),
         ) {
             item(key = "hero") {
-                HeroBlock(
-                    compact = shortViewport,
-                    state = state,
-                    isFavorite = isFavorite,
-                    downloadState = downloadState,
-                    seasonDownloads = seasonDownloads,
-                    onPlay = onPlay,
-                    onStartOver = onStartOver,
-                    onToggleFavorite = onToggleFavorite,
-                    onMarkMovieWatched = onMarkMovieWatched,
-                    onMarkMovieUnwatched = onMarkMovieUnwatched,
-                    onDownloadMovie = onDownloadMovie,
-                    onDownloadSeason = onDownloadSeason,
-                    readMoreFocus = heroReadMoreFocus,
-                    onReadMore = {
-                        reader = ReaderRequest(
-                            title = item.title,
-                            meta = listOfNotNull(
-                                item.year,
-                                metaLine(details),
-                                details.genres.take(3).joinToString(" · ") { it.name }
-                                    .takeIf { it.isNotBlank() },
-                            ).joinToString("  ·  ").takeIf { it.isNotBlank() },
-                            body = item.overview,
-                            imageUrl = item.posterUrl,
-                            imageWide = false,
-                            restore = heroReadMoreFocus,
-                        )
-                    },
-                )
+                Box(Modifier.onFocusChanged { heroFocused.value = it.hasFocus }) {
+                    HeroBlock(
+                        compact = shortViewport,
+                        state = state,
+                        isFavorite = isFavorite,
+                        downloadState = downloadState,
+                        seasonDownloads = seasonDownloads,
+                        onPlay = onPlay,
+                        onStartOver = onStartOver,
+                        onToggleFavorite = onToggleFavorite,
+                        onMarkMovieWatched = onMarkMovieWatched,
+                        onMarkMovieUnwatched = onMarkMovieUnwatched,
+                        onDownloadMovie = onDownloadMovie,
+                        onDownloadSeason = onDownloadSeason,
+                        playAnchor = playAnchor,
+                        readMoreFocus = heroReadMoreFocus,
+                        onReadMore = {
+                            reader = ReaderRequest(
+                                title = item.title,
+                                meta = listOfNotNull(
+                                    item.year,
+                                    metaLine(details),
+                                    details.genres.take(3).joinToString(" · ") { it.name }
+                                        .takeIf { it.isNotBlank() },
+                                ).joinToString("  ·  ").takeIf { it.isNotBlank() },
+                                body = item.overview,
+                                imageUrl = item.posterUrl,
+                                imageWide = false,
+                                restore = heroReadMoreFocus,
+                            )
+                        },
+                    )
+                }
             }
 
             if (state.isTv && state.seasons.isNotEmpty()) {
@@ -323,7 +390,9 @@ private fun DetailsContent(
                         state = state,
                         downloads = seasonDownloads,
                         onDownloadEpisode = onDownloadEpisode,
+                        focusTicket = focusTicket,
                         onPlayEpisode = { ep ->
+                            focusTicket.record(ROW_EPISODES, episodeKey(ep))
                             onPlay(MediaType.TV, item.id, ep.seasonNumber, ep.episodeNumber)
                         },
                         onToggleWatched = { ep, watched ->
@@ -345,9 +414,10 @@ private fun DetailsContent(
             if (state.similar.isNotEmpty()) {
                 item(key = "similar") {
                     TvMediaRow(
-                        title = "More Like This",
+                        title = ROW_SIMILAR,
                         items = state.similar,
-                        onItemClick = onMediaClick,
+                        onItemClick = onSimilarOpen,
+                        focusTicket = focusTicket,
                     )
                 }
             }
@@ -411,7 +481,7 @@ private fun TvCastRow(cast: List<com.slickstream.core.model.CastMember>) {
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         coil.compose.AsyncImage(
-                            model = member.profileUrl,
+                            model = rememberTvThumbnail(member.profileUrl, 240, 240),
                             contentDescription = member.name,
                             contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                             modifier = Modifier
@@ -458,24 +528,14 @@ private fun HeroBlock(
     onMarkMovieUnwatched: () -> Unit,
     onDownloadMovie: () -> Unit,
     onDownloadSeason: () -> Unit,
+    /** Worn by Play; the screen decides when it takes focus. */
+    playAnchor: TvFocusAnchor,
     /** Anchor for the "Read more" pill, so closing the reader can put focus back on it. */
     readMoreFocus: FocusRequester,
     onReadMore: () -> Unit,
 ) {
     val details = state.details ?: return
     val item = details.item
-
-    // Details hides the rail — land focus on Play ONCE when this screen opens so the first D-pad press
-    // isn't swallowed. Keyed on Unit (not item.id): a "More like this" jump opens a NEW details screen
-    // whose own effect focuses its Play, while re-keying on item.id could yank focus off the episode list
-    // you were browsing.
-    val playFocus = androidx.compose.runtime.remember { androidx.compose.ui.focus.FocusRequester() }
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        repeat(20) {
-            kotlinx.coroutines.delay(40)
-            if (runCatching { playFocus.requestFocus() }.isSuccess) return@LaunchedEffect
-        }
-    }
 
     Column(
         modifier = Modifier
@@ -610,7 +670,7 @@ private fun HeroBlock(
                         }
                     },
                     primary = true,
-                    modifier = Modifier.focusRequester(playFocus),
+                    modifier = Modifier.tvFocusAnchor(playAnchor),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.PlayArrow,
@@ -659,7 +719,11 @@ private fun HeroBlock(
                 if (state.isTv) {
                     // Same predicate downloadSeason enqueues with (aired OR unknown air date) — the
                     // aggregate must count exactly what a tap creates or the label lies/freezes.
-                    val aired = state.episodes.filter { it.isDownloadable() }
+                    // Remembered: every download tick recomposes this, and the date check isn't free.
+                    val aired = remember(state.episodes) {
+                        val today = isoToday()
+                        state.episodes.filter { it.isDownloadable(today) }
+                    }
                     val doneCount = aired.count { seasonDownloads[it.episodeNumber]?.isComplete == true }
                     val seasonActive = aired.any {
                         val s = seasonDownloads[it.episodeNumber]?.status
@@ -896,6 +960,7 @@ private fun SeasonSelector(
 private fun EpisodeList(
     state: DetailsUiState,
     downloads: Map<Int, com.slickstream.core.model.Download>,
+    focusTicket: TvFocusTicket,
     onDownloadEpisode: (Episode) -> Unit,
     onPlayEpisode: (Episode) -> Unit,
     onToggleWatched: (Episode, watched: Boolean) -> Unit,
@@ -914,24 +979,39 @@ private fun EpisodeList(
             modifier = Modifier.padding(start = 48.dp),
         )
 
-        else -> LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            contentPadding = PaddingValues(horizontal = 48.dp, vertical = 6.dp),
-        ) {
-            items(
-                state.episodes,
-                key = { "${it.seasonNumber}-${it.episodeNumber}" },
-                contentType = { "episode" },
-            ) { ep ->
-                EpisodeCard(
-                    episode = ep,
-                    progress = state.episodeProgress[ep.episodeNumber],
-                    download = downloads[ep.episodeNumber],
-                    onClick = { onPlayEpisode(ep) },
-                    onToggleWatched = { watched -> onToggleWatched(ep, watched) },
-                    onDownload = { onDownloadEpisode(ep) },
-                    onShowSynopsis = onShowSynopsis,
-                )
+        else -> {
+            val rowState = rememberLazyListState()
+            // Back from the player: focus the episode it was opened from.
+            val pendingKey = focusTicket.pendingItemFor(ROW_EPISODES)
+            val restoreIndex = remember(pendingKey, state.episodes) {
+                if (pendingKey.isEmpty()) -1 else state.episodes.indexOfFirst { episodeKey(it) == pendingKey }
+            }
+            LaunchedEffect(restoreIndex) {
+                if (restoreIndex < 0 || !focusTicket.claim()) return@LaunchedEffect
+                rowState.bringItemIntoComposition(restoreIndex)
+                focusTicket.anchor.requestUntilFocused()
+            }
+            LazyRow(
+                state = rowState,
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(horizontal = 48.dp, vertical = 6.dp),
+            ) {
+                items(
+                    state.episodes,
+                    key = { episodeKey(it) },
+                    contentType = { "episode" },
+                ) { ep ->
+                    EpisodeCard(
+                        episode = ep,
+                        progress = state.episodeProgress[ep.episodeNumber],
+                        download = downloads[ep.episodeNumber],
+                        focusAnchor = focusTicket.anchor.takeIf { episodeKey(ep) == pendingKey },
+                        onClick = { onPlayEpisode(ep) },
+                        onToggleWatched = { watched -> onToggleWatched(ep, watched) },
+                        onDownload = { onDownloadEpisode(ep) },
+                        onShowSynopsis = onShowSynopsis,
+                    )
+                }
             }
         }
     }
@@ -956,6 +1036,7 @@ private fun EpisodeCard(
     episode: Episode,
     progress: Float?,
     download: com.slickstream.core.model.Download?,
+    focusAnchor: TvFocusAnchor?,
     onClick: () -> Unit,
     onToggleWatched: (watched: Boolean) -> Unit,
     onDownload: () -> Unit,
@@ -967,7 +1048,9 @@ private fun EpisodeCard(
     // A future/unreleased episode is shown (info + air date) but can't be played — disabling the
     // Surface makes it non-clickable so the D-pad lands on the last AIRED episode instead. BUT a
     // downloaded episode is always playable (offline), even one with no/future air date.
-    val aired = episode.hasAired()
+    val aired = remember(episode) { episode.hasAired() }
+    // Same rule as Episode.isDownloadable(), without asking for today's date again.
+    val downloadable = episode.airDate == null || aired
     val playable = aired || download?.isComplete == true
     Column(
         modifier = Modifier.width(300.dp),
@@ -989,7 +1072,7 @@ private fun EpisodeCard(
             ),
         ),
         scale = ClickableSurfaceDefaults.scale(scale = 1f, focusedScale = 1.06f),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.tvFocusAnchor(focusAnchor).fillMaxWidth(),
     ) {
         Column {
             Box(
@@ -1004,7 +1087,7 @@ private fun EpisodeCard(
                     ImageRequest.Builder(context)
                         .data(episode.stillUrl)
                         .size(640, 360)
-                        .crossfade(true)
+                        .crossfade(false)
                         .build()
                 }
                 AsyncImage(
@@ -1122,7 +1205,7 @@ private fun EpisodeCard(
         // matches what downloadSeason enqueues); the synopsis pill is NOT, because an UNAIRED episode's
         // description is exactly the thing you want to read, and it was the one thing you couldn't.
         val hasSynopsis = episode.overview.isNotBlank()
-        if (episode.isDownloadable() || hasSynopsis) {
+        if (downloadable || hasSynopsis) {
             val toggleShape = RoundedCornerShape(50)
             // THREE pills in a hard-bounded row overflow. The card Column is .width(300.dp), so this Row
             // has ~296dp: "Mark watched" (~127dp) + "Downloaded" (~116dp) + the icon pill (42dp) + spacing
@@ -1133,12 +1216,12 @@ private fun EpisodeCard(
             // dp of margin, drop the LONGEST label when all three coexist: the check icon alone is
             // self-evident, and this leaves ~84dp of slack even at the largest TV font size. The download
             // label is kept because it carries live state ("45%", "Queued", "Retry").
-            val threeUp = episode.isDownloadable() && hasSynopsis
+            val threeUp = downloadable && hasSynopsis
             Row(
                 modifier = Modifier.padding(start = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(if (threeUp) 6.dp else 8.dp),
             ) {
-                if (episode.isDownloadable()) {
+                if (downloadable) {
                 Surface(
                     onClick = { onToggleWatched(isWatched) },
                     shape = ClickableSurfaceDefaults.shape(shape = toggleShape),

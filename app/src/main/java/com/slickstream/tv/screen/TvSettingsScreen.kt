@@ -39,6 +39,9 @@ import com.slickstream.BuildConfig
 import com.slickstream.feature.settings.SettingsViewModel
 import com.slickstream.feature.update.UpdateUiState
 import com.slickstream.feature.update.UpdateViewModel
+import com.slickstream.tv.components.ConsumeOnResume
+import com.slickstream.tv.components.rememberTvFocusTicket
+import com.slickstream.tv.components.tvFocusAnchor
 import com.slickstream.ui.theme.Brand
 
 /**
@@ -74,8 +77,12 @@ fun TvSettingsScreen(
     }
 
     // Rail is hidden here — land focus on the first setting so the first D-pad press isn't swallowed.
+    // Coming back from calibration returns to its button instead (the list keeps its scroll position).
+    val focusTicket = rememberTvFocusTicket()
+    focusTicket.ConsumeOnResume()
     val firstFocus = androidx.compose.runtime.remember { androidx.compose.ui.focus.FocusRequester() }
     androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (focusTicket.isReturning && focusTicket.anchor.requestUntilFocused()) return@LaunchedEffect
         repeat(12) {
             kotlinx.coroutines.delay(40)
             if (runCatching { firstFocus.requestFocus() }.isSuccess) return@LaunchedEffect
@@ -86,9 +93,9 @@ fun TvSettingsScreen(
         modifier = modifier
             .fillMaxSize()
             .background(Brand.Background)
-            // Outer pad trimmed — the screen-wide overscan inset in TvApp supplies the safe margin.
-            .padding(horizontal = 8.dp),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 56.dp),
+            // TvApp applies no inset, so this screen keeps its own text clear of the panel's cropped edge.
+            .padding(horizontal = 48.dp),
+        contentPadding = PaddingValues(top = 27.dp, bottom = 56.dp),
         verticalArrangement = Arrangement.spacedBy(26.dp),
     ) {
         item {
@@ -180,7 +187,11 @@ fun TvSettingsScreen(
                 TvOptionRow("Interface density", UiDensity.entries, settings.density, { it.label }, viewModel::setDensity)
                 val calShape = RoundedCornerShape(50)
                 Surface(
-                    onClick = onOpenCalibration,
+                    onClick = {
+                        focusTicket.record("", "calibration")
+                        onOpenCalibration()
+                    },
+                    modifier = Modifier.tvFocusAnchor(focusTicket.anchor),
                     shape = ClickableSurfaceDefaults.shape(shape = calShape),
                     colors = ClickableSurfaceDefaults.colors(
                         containerColor = Brand.Surface,

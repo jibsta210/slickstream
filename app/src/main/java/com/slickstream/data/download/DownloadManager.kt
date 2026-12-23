@@ -4,6 +4,9 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import com.slickstream.core.model.DataResult
 import com.slickstream.core.model.Download
 import com.slickstream.core.model.DownloadStatus
@@ -28,19 +31,32 @@ import com.slickstream.data.torrent.TorrentEngine
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -67,6 +83,7 @@ class DownloadManager @Inject constructor(
     private val profiles: ProfileRepository,
     private val deviceProfile: com.slickstream.core.common.DeviceProfile,
     private val imdbIdResolver: ImdbIdResolver,
+    private val network: NetworkMonitor,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val workLock = Mutex()
@@ -98,8 +115,18 @@ class DownloadManager @Inject constructor(
         (context.getExternalFilesDir("downloads") ?: File(context.filesDir, "downloads")).apply { mkdirs() }
     }
 
-    /** Live list of downloads for the Downloads screen (newest first). */
-    val downloads: Flow<List<Download>> = dao.observeAll().map { rows -> rows.map { it.toDownload() } }
+    /** True while the queue sits still for lack of a network, so the service can let the device sleep. */
+    private val _waitingForNetwork = MutableStateFlow(false)
+    val waitingForNetwork: StateFlow<Boolean> = _waitingForNetwork.asStateFlow()
+
+    /** Download key -> what the user can do about its failure. */
+    private val failureNotes = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    /** Live list of downloads for the Downloads screen (newest first). Mapped off-main: every progress
+     *  write re-emits the whole table to each observer. */
+    val downloads: Flow<List<Download>> = combine(dao.observeAll(), failureNotes) { rows, notes ->
+        rows.map { row -> row.toDownload().let { it.copy(note = notes[it.key]) } }
+    }.flowOn(Dispatchers.Default)
 
     /** Live status of one item — for the details-screen Download button. */
     fun observe(mediaId: Int, type: MediaType, season: Int?, episode: Int?): Flow<Download?> =
@@ -109,7 +136,16 @@ class DownloadManager @Inject constructor(
     fun resumeInterrupted() {
         scope.launch {
             runCatching {
+                // Files are listed BEFORE the rows are read, so a download created in between has a row
+                // by the time its file is judged.
+                val files = downloadsDir.listFiles()?.toList().orEmpty()
                 val all = dao.getAll().map { it.toDownload() }
+                orphanedDownloadFiles(
+                    files, all.map { it.key }.toSet(), all.mapNotNull { it.filePath }.toSet(),
+                ).forEach {
+                    Log.w(TAG, "removing ${it.name}: no download owns it")
+                    it.delete()
+                }
                 // JUNK SWEEP: builds before the anti-fake floors could store a 2 MB fake as COMPLETED
                 // ("Downloaded" that plays seconds of junk). Purge the junk artifacts and RE-QUEUE — the
                 // user asked for this title, and with the floors + failover it now lands a real source.
@@ -204,15 +240,52 @@ class DownloadManager @Inject constructor(
         }
     }
 
+    /**
+     * Android 15 has cut off our background time. Stop working, leave the rows QUEUED, and carry on the
+     * next time the user opens the app, which also resets the limit.
+     */
+    fun pauseForSystemLimit() {
+        val jobs = activeJobs.values.toList()
+        jobs.forEach { it.cancel() }
+        scope.launch {
+            withTimeoutOrNull(WORKER_STOP_TIMEOUT_MS) { jobs.joinAll() }
+            runCatching {
+                dao.getAll().map { it.toDownload() }
+                    .filter { it.status == DownloadStatus.DOWNLOADING }
+                    .forEach { setStatus(it, DownloadStatus.QUEUED) }
+            }.onFailure { Log.w(TAG, "pauseForSystemLimit failed", it) }
+            withContext(Dispatchers.Main) {
+                val lifecycle = ProcessLifecycleOwner.get().lifecycle
+                lifecycle.addObserver(object : DefaultLifecycleObserver {
+                    override fun onStart(owner: LifecycleOwner) {
+                        lifecycle.removeObserver(this)
+                        resumeInterrupted()
+                    }
+                })
+            }
+        }
+    }
+
     /** Delete a download: STOP it if running, then unpin + remove its files + drop the row. */
     suspend fun delete(d: Download) = withContext(Dispatchers.IO) {
         runCatching {
             // Cancel first so the worker stops writing progress / re-pinning as we tear the row down.
-            activeJobs.remove(d.key)?.cancel()
+            val worker = activeJobs.remove(d.key)
+            worker?.cancel()
+            // The caller's copy may be older than the row: the worker can have picked a source (and pinned
+            // it) while the "delete?" question was on screen.
+            val hashes = setOfNotNull(
+                d.infoHash,
+                dao.get(d.mediaId, d.mediaType, d.season ?: -1, d.episode ?: -1)?.infoHash,
+            )
             // Drop the row BEFORE deciding on eviction so the still-referenced check below sees the
             // remaining rows only.
             dao.deleteByKey(d.mediaId, d.mediaType, d.season ?: -1, d.episode ?: -1)
-            d.infoHash?.let { hash ->
+            setNote(d.key, null)
+            // Let the worker let go of its file. Bounded: it may be inside a blocking socket read, after
+            // which it stops without touching the disk again.
+            worker?.let { withTimeoutOrNull(WORKER_STOP_TIMEOUT_MS) { it.join() } }
+            hashes.forEach { hash ->
                 // SEASON-PACK GUARD: every episode downloaded from one pack shares this infoHash, and
                 // evict() deletes ALL of the torrent's files. Only unpin+evict when no other download
                 // row still references the hash — otherwise deleting E02 would nuke E01's finished file.
@@ -224,9 +297,18 @@ class DownloadManager @Inject constructor(
                     if (!torrentStreamer.isStreaming(hash)) cache.evict(hash)
                 }
             }
-            d.filePath?.let { p -> if (p.startsWith(downloadsDir.absolutePath)) File(p).delete() }
+            // By key, not by the row's path: while a torrent is being saved that still points at the cache.
+            deleteLocalFiles(d.key)
         }
     }
+
+    /** Everything in the downloads dir that belongs to [key]: the video, a partial, its resume info. */
+    private fun deleteLocalFiles(key: String) {
+        downloadsDir.listFiles()?.filter { downloadKeyOf(it) == key }?.forEach { it.delete() }
+    }
+
+    private fun setNote(key: String, note: String?) =
+        failureNotes.update { if (note == null) it - key else it + (key to note) }
 
     /** The local file path to play offline, or null if not (yet) downloaded. */
     suspend fun completedFilePath(mediaId: Int, type: MediaType, season: Int?, episode: Int?): String? =
@@ -267,7 +349,47 @@ class DownloadManager @Inject constructor(
         job.start()
     }
 
-    private suspend fun runDownload(d: Download) {
+    private suspend fun runDownload(first: Download) {
+        setNote(first.key, null)
+        var d = first
+        while (true) {
+            awaitNetwork()
+            try {
+                if (tryAllSources(d)) return
+                if (network.isOnline()) break
+            } catch (e: WaitingForNetworkException) {
+                Log.i(TAG, "${d.key}: network lost, will continue when it is back (${e.cause?.message})")
+            } catch (e: NotEnoughSpaceException) {
+                Log.w(TAG, "${d.key}: ${e.message}")
+                fail(d, NOT_ENOUGH_SPACE_NOTE)
+                return
+            }
+            // Offline: keep the row's source and its bytes, and go again once there is a network.
+            d = dao.get(d.mediaId, d.mediaType, d.season ?: -1, d.episode ?: -1)?.toDownload() ?: return
+            setStatus(d, DownloadStatus.QUEUED)
+            delay(NETWORK_SETTLE_MS)
+        }
+        fail(d, null)
+    }
+
+    private suspend fun fail(d: Download, note: String?) {
+        deleteLocalFiles(d.key)   // a partial is no use to a failed row: retry picks a source afresh
+        setNote(d.key, note)
+        setStatus(d.copy(downloadedBytes = 0L, totalBytes = 0L), DownloadStatus.FAILED)
+    }
+
+    private suspend fun awaitNetwork() {
+        if (network.isOnline()) return
+        _waitingForNetwork.value = true
+        try {
+            network.awaitOnline()
+        } finally {
+            _waitingForNetwork.value = false
+        }
+    }
+
+    /** True once one source is saved. False when every candidate failed on its own merits. */
+    private suspend fun tryAllSources(d: Download): Boolean {
         // FAILOVER: new releases are riddled with fake/decoy sources (a 2 MB "movie" that downloads to
         // an honest 100%). One junk source must advance to the next-best candidate, not strand the row
         // as FAILED — and NEVER be presented as Downloaded. Each attempt persists its source + resets
@@ -275,14 +397,16 @@ class DownloadManager @Inject constructor(
         // rethrows and stops the loop; only real failures fail over.
         val minBytes = minBytesFor(d)
         val tried = mutableSetOf<String>()
-        suspend fun attempt(source: StreamSource): Boolean {
+        suspend fun attempt(source: StreamSource, resuming: Boolean = false): Boolean {
             tried += source.attemptKey()
             val withSource = d.copy(
                 quality = source.quality, sizeBytes = source.sizeBytes ?: 0L,
                 infoHash = source.infoHash.takeIf { !source.isDirect }, magnetUri = source.magnetUri.takeIf { it.isNotBlank() },
                 fileIndex = source.fileIndex.takeIf { !source.isDirect },
                 directUrl = source.directUrl, status = DownloadStatus.DOWNLOADING,
-                downloadedBytes = 0L, totalBytes = 0L, filePath = null,
+                downloadedBytes = if (resuming) d.downloadedBytes else 0L,
+                totalBytes = if (resuming) d.totalBytes else 0L,
+                filePath = null,
             )
             dao.upsert(DownloadEntity.from(withSource))
             return try {
@@ -290,7 +414,12 @@ class DownloadManager @Inject constructor(
                 true
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
+            } catch (e: NotEnoughSpaceException) {
+                throw e
+            } catch (e: WaitingForNetworkException) {
+                throw e
             } catch (e: Exception) {
+                if (e !is SourceRejectedException && !network.isOnline()) throw WaitingForNetworkException(e)
                 Log.w(TAG, "source failed for ${d.key} (${source.provider} ${source.quality} ${source.sizeBytes ?: "?"}B): ${e.message}")
                 false
             }
@@ -305,13 +434,13 @@ class DownloadManager @Inject constructor(
             } else {
                 picked
             }
-            if (attempt(resume)) return
+            if (attempt(resume, resuming = true)) return true
         }
         for (source in resolveCandidates(d, minBytes, details)) {
             if (source.attemptKey() in tried) continue
-            if (attempt(source)) return
+            if (attempt(source)) return true
         }
-        setStatus(d.copy(downloadedBytes = 0L, totalBytes = 0L), DownloadStatus.FAILED)
+        return false
     }
 
     /** Identity of an attempt for the failover tried-set: URL for directs, infoHash for torrents. */
@@ -454,14 +583,22 @@ class DownloadManager @Inject constructor(
         // multi-GB file continues afterward. Pin across the entire attempt so cache pressure cannot
         // delete the completed sparse file halfway through that copy.
         cache.pin(source.infoHash)
+        deleteLocalFiles(d.key)   // a partial left by an earlier direct source
         try {
             downloadPinnedTorrent(d, source, minBytes)
         } catch (e: Exception) {
+            // Not the swarm's fault: keep the pin and every byte, so the retry carries on from here.
+            if (e !is kotlinx.coroutines.CancellationException && e !is SourceRejectedException &&
+                e !is NotEnoughSpaceException && !network.isOnline()
+            ) throw WaitingForNetworkException(e)
             // Cancellation is normally delete()/shutdown: retain the pin for resumable shutdown, while
             // delete() explicitly drops it after removing the row. A real failed candidate is unpinned
             // and evicted only when no sibling download still depends on the same season pack.
             if (e !is kotlinx.coroutines.CancellationException && !hashUsedByOtherRow(source.infoHash, d.key)) {
                 cache.unpin(source.infoHash)
+                // Fully fetched and only the copy didn't fit: leave it as ordinary cache, so a retry
+                // after freeing space has nothing to download again.
+                if (e is NotEnoughSpaceException && isFullyFetched(source.infoHash)) throw e
                 scope.launch {
                     repeat(20) {
                         if (!torrentStreamer.isStreaming(source.infoHash)) {
@@ -479,15 +616,18 @@ class DownloadManager @Inject constructor(
     private suspend fun downloadPinnedTorrent(d: Download, source: StreamSource, minBytes: Long) {
         var lastWrite = 0L
         var lastBytes = -1L
-        var lastAdvanceAt = android.os.SystemClock.elapsedRealtime()
+        // uptimeMillis, not elapsedRealtime: time the device spent asleep says nothing about the swarm.
+        var lastAdvanceAt = android.os.SystemClock.uptimeMillis()
         var completedPath: String? = null
+        var spaceChecked = false
         // first { done } CANCELS the (hot, never-completing) streamer flow the instant the file is fully
         // downloaded — releasing workLock so the next queued item (e.g. the rest of a season) can run.
         // A plain collect{ return@collect } would loop forever and jam the queue. A terminal ERROR
         // throws out to the failover loop, which tries the next source.
         // concentrate=false: an offline download wants EVERY piece on disk, and nothing reads to advance a
         // moving window — so it must fetch the whole file, not just a head/playhead window.
-        val finalStatus = torrentStreamer.start(source, startPositionFraction = 0f, concentrate = false)
+        val finalStatus = try {
+            torrentStreamer.start(source, startPositionFraction = 0f, concentrate = false, background = true)
                 .onEach { status ->
                     if (status.state == StreamState.ERROR) {
                         throw java.io.IOException(status.errorMessage ?: "torrent error")
@@ -497,7 +637,14 @@ class DownloadManager @Inject constructor(
                     // name check, downloads to an honest 100%, and looked Downloaded. A movie can't be
                     // 2 MB — abort the moment the size is known instead of saving junk.
                     if (status.totalBytes in 1 until minBytes) {
-                        throw java.io.IOException("selected file too small to be real (${status.totalBytes} B < $minBytes B)")
+                        throw SourceRejectedException("selected file too small to be real (${status.totalBytes} B < $minBytes B)")
+                    }
+                    // Once the file is selected (before that, totalBytes is only what the indexer claimed).
+                    if (!spaceChecked && engine.fileLength(source.infoHash) > 0L) {
+                        spaceChecked = true
+                        val total = engine.fileLength(source.infoHash)
+                        val onDisk = engine.filePath(source.infoHash)?.let { cache.allocatedBytes(File(it)) } ?: 0L
+                        requireSpace(toFetch = (total - onDisk).coerceAtLeast(0L), toCopy = total)
                     }
                     if (status.progress >= 0.999f && status.totalBytes > 0) {
                         // Capture while this flow still owns the hash/file selection. A player may
@@ -507,10 +654,13 @@ class DownloadManager @Inject constructor(
                     // STALL GUARD: many fakes resolve metadata then deliver nothing (fabricated seeder
                     // counts, dead swarm). Without an escape, first{} would hang forever, holding
                     // workLock and jamming every queued download behind this one.
-                    val nowElapsed = android.os.SystemClock.elapsedRealtime()
-                    if (status.downloadedBytes > lastBytes) {
-                        lastBytes = status.downloadedBytes; lastAdvanceAt = nowElapsed
-                    } else if (nowElapsed - lastAdvanceAt > STALL_TIMEOUT_MS) {
+                    // Having no network is not a dead swarm: the clock only runs while there is one.
+                    val online = network.isOnline()
+                    _waitingForNetwork.value = !online
+                    val uptime = android.os.SystemClock.uptimeMillis()
+                    if (status.downloadedBytes > lastBytes || !online) {
+                        lastBytes = maxOf(lastBytes, status.downloadedBytes); lastAdvanceAt = uptime
+                    } else if (uptime - lastAdvanceAt > STALL_TIMEOUT_MS) {
                         throw java.io.IOException("no progress in ${STALL_TIMEOUT_MS / 60_000} min — dead swarm")
                     }
                     val now = System.currentTimeMillis()
@@ -518,7 +668,8 @@ class DownloadManager @Inject constructor(
                         lastWrite = now
                         dao.updateProgress(
                             d.mediaId, d.mediaType, d.season ?: -1, d.episode ?: -1,
-                            DownloadStatus.DOWNLOADING.name, status.downloadedBytes, status.totalBytes,
+                            (if (online) DownloadStatus.DOWNLOADING else DownloadStatus.QUEUED).name,
+                            status.downloadedBytes, status.totalBytes,
                             engine.filePath(source.infoHash),
                         )
                     }
@@ -528,9 +679,12 @@ class DownloadManager @Inject constructor(
                 // guarded cleanup below applies.
                 .also { fin ->
                     if (fin.totalBytes < minBytes) {
-                        throw java.io.IOException("downloaded file too small to be real (${fin.totalBytes} B < $minBytes B)")
+                        throw SourceRejectedException("downloaded file too small to be real (${fin.totalBytes} B < $minBytes B)")
                     }
                 }
+        } finally {
+            _waitingForNetwork.value = false
+        }
         // DURABLE RELOCATION: the torrent's file lives in the app CACHE dir, which the OS can reclaim
         // under storage pressure — so "downloaded for the plane" could silently vanish. Copy it into the
         // persistent downloads dir (same place direct downloads land) and point the row THERE, so offline
@@ -540,25 +694,60 @@ class DownloadManager @Inject constructor(
             ?: throw java.io.IOException("engine reported no file for completed torrent")
         val ext = src.name.substringAfterLast('.', "mkv")
         val dest = File(downloadsDir, "${d.key}.$ext")
-        runCatching { if (dest.exists()) dest.delete(); src.copyTo(dest, overwrite = true) }
-            .onFailure { runCatching { dest.delete() }; throw java.io.IOException("failed to persist download: ${it.message}") }
-        if (dest.length() < minBytes || dest.length() < src.length()) {
+        requireSpace(toFetch = 0L, toCopy = src.length())   // hours may have passed since the first check
+        // Until the COMPLETED row is written nothing owns dest, so any exit before that removes it.
+        try {
+            copyCancellable(src, dest)
+            if (dest.length() < minBytes || dest.length() < src.length()) {
+                throw IOException("persisted copy incomplete (${dest.length()} of ${src.length()} B)")
+            }
+            // We now own a durable copy, so the cache torrent no longer needs protection — unpin and let the
+            // LRU reclaim it normally. Do NOT evict: a season-pack sibling may still be downloading from the
+            // same torrent, and evict() deletes ALL the torrent's files.
+            // NonCancellable: a cancel landing on the commit must not leave a COMPLETED row whose file the
+            // catch below then deletes.
+            withContext(NonCancellable) {
+                dao.updateProgress(
+                    d.mediaId, d.mediaType, d.season ?: -1, d.episode ?: -1,
+                    DownloadStatus.COMPLETED.name, finalStatus.totalBytes, finalStatus.totalBytes,
+                    dest.absolutePath,
+                )
+            }
+        } catch (t: Throwable) {
             runCatching { dest.delete() }
-            throw java.io.IOException("persisted copy incomplete (${dest.length()} of ${src.length()} B)")
+            if (isOutOfSpace(t)) throw NotEnoughSpaceException("disk filled while saving")
+            throw t
         }
-        // We now own a durable copy, so the cache torrent no longer needs protection — unpin and let the
-        // LRU reclaim it normally. Do NOT evict: a season-pack sibling may still be downloading from the
-        // same torrent, and evict() deletes ALL the torrent's files.
-        dao.updateProgress(
-            d.mediaId, d.mediaType, d.season ?: -1, d.episode ?: -1,
-            DownloadStatus.COMPLETED.name, finalStatus.totalBytes, finalStatus.totalBytes,
-            dest.absolutePath,
-        )
         // The durable row is committed. Keep the cache pinned only if another non-durable/legacy row
         // still relies on this same hash.
         if (!hashUsedByOtherRow(source.infoHash, d.key)) runCatching { cache.unpin(source.infoHash) }
     }
 
+    /** Every byte of the selected file is physically on disk. */
+    private fun isFullyFetched(hash: String): Boolean = engine.snapshot(hash)?.isFinished == true
+
+    /** Make sure the rest of a file and its durable copy fit, clearing old cache first if they don't. */
+    private suspend fun requireSpace(toFetch: Long, toCopy: Long) {
+        if (shortfall(toFetch, toCopy) == 0L) return
+        torrentStreamer.makeRoom(toFetch + toCopy)
+        val missing = shortfall(toFetch, toCopy)
+        if (missing > 0L) throw NotEnoughSpaceException("$missing more bytes of storage needed")
+    }
+
+    private fun shortfall(toFetch: Long, toCopy: Long): Long {
+        val cacheDir = context.cacheDir
+        if (downloadsDir.totalSpace <= 0L || cacheDir.totalSpace <= 0L) return 0L   // unreadable: just try
+        return storageShortfall(
+            toFetch, toCopy, cacheDir.usableSpace, downloadsDir.usableSpace,
+            sameVolume = cacheDir.totalSpace == downloadsDir.totalSpace, margin = SPACE_MARGIN_BYTES,
+        )
+    }
+
+    /**
+     * Fetch a direct/RD file, continuing a partial of the same URL if one is on disk. A dropped
+     * connection continues where it stopped; the partial is only thrown away when the source turns out to
+     * be bad, changes under us, or is swapped for another one.
+     */
     private suspend fun downloadDirect(d: Download, source: StreamSource, minBytes: Long) {
         val url = source.directUrl ?: return
         // Keep the real container extension so ExoPlayer infers the right extractor for offline play
@@ -566,56 +755,139 @@ class DownloadManager @Inject constructor(
         val ext = url.substringBefore('?').substringAfterLast('.', "")
             .lowercase().takeIf { it in setOf("mp4", "mkv", "webm", "mov", "m4v", "avi", "ts") } ?: "mp4"
         val out = File(downloadsDir, "${d.key}.$ext")
+        val infoFile = File(downloadsDir, "${d.key}.partial")
+        var info = runCatching { infoFile.takeIf { it.exists() }?.readText() }.getOrNull()
+            ?.let { PartialInfo.decode(it) }?.takeIf { it.url == url && out.length() > 0L }
+        if (info == null) deleteLocalFiles(d.key)
+
+        var failures = 0
+        while (true) {
+            val before = out.length()
+            try {
+                val done = transferDirect(d, source, url, out, info, minBytes) { fresh ->
+                    info = fresh
+                    infoFile.writeText(fresh.encode())
+                }
+                if (done) break
+                info = null
+                deleteLocalFiles(d.key)
+                if (++failures > MAX_DIRECT_RETRIES) throw SourceRejectedException("file keeps changing")
+            } catch (e: SourceRejectedException) {
+                deleteLocalFiles(d.key)
+                throw e
+            } catch (e: NotEnoughSpaceException) {
+                throw e
+            } catch (e: IOException) {
+                currentCoroutineContext().ensureActive()
+                if (isOutOfSpace(e)) throw NotEnoughSpaceException("disk filled while downloading")
+                val have = out.length()
+                if (!network.isOnline()) {
+                    if (have == 0L) throw WaitingForNetworkException(e)
+                    // Wait right here rather than going back through the row, which doesn't store the
+                    // request headers some hosts insist on.
+                    setStatus(d.copy(downloadedBytes = have, totalBytes = info?.total ?: 0L), DownloadStatus.QUEUED)
+                    awaitNetwork()
+                    delay(NETWORK_SETTLE_MS)
+                    continue
+                }
+                if (have == 0L) throw e   // never delivered anything: a dead link, not a dropped one
+                if (have - before >= RETRY_RESET_BYTES) failures = 0
+                if (++failures > MAX_DIRECT_RETRIES) throw e
+                Log.i(TAG, "${d.key}: connection dropped at $have B, continuing ($failures): ${e.message}")
+                delay(DIRECT_RETRY_BASE_MS shl (failures - 1))
+            }
+        }
+        val size = out.length()
+        dao.updateProgress(d.mediaId, d.mediaType, d.season ?: -1, d.episode ?: -1,
+            DownloadStatus.COMPLETED.name, size, size, out.absolutePath)
+        infoFile.delete()
+    }
+
+    /** One request. True when [out] is complete, false when the partial is stale and must be dropped. */
+    private suspend fun transferDirect(
+        d: Download,
+        source: StreamSource,
+        url: String,
+        out: File,
+        info: PartialInfo?,
+        minBytes: Long,
+        onFileStarted: (PartialInfo) -> Unit,
+    ): Boolean {
+        currentCoroutineContext().ensureActive()   // never re-create a file delete() has just removed
+        val have = if (info != null) out.length() else 0L
+        if (info != null && info.total > 0L && have == info.total) return true
         val req = Request.Builder().url(url).apply {
             source.requestHeaders.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) header(k, v) }
+            header("Accept-Encoding", "identity")   // byte offsets must mean file bytes
+            if (have > 0L) {
+                header("Range", "bytes=$have-")
+                info?.validator?.let { header("If-Range", it) }
+            }
         }.build()
-        try {
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw java.io.IOException("HTTP ${resp.code}")
-                val body = resp.body ?: throw java.io.IOException("empty body")
-                // DEAD/PLACEHOLDER GUARD: expired RD links and "configure this addon" placeholders come
-                // back HTTP 200 with an HTML/JSON body — that used to be saved as a 2 MB ".mp4" and
-                // shown as Downloaded. Reject non-media bodies and implausibly small advertised sizes
-                // BEFORE wasting the transfer.
-                val ct = body.contentType()?.toString()?.lowercase() ?: ""
-                if (ct.startsWith("text/") || ct.contains("json") || ct.contains("xml") || ct.contains("html")) {
-                    throw java.io.IOException("non-media response: $ct")
-                }
-                val declared = body.contentLength()
-                if (declared in 1 until minBytes) {
-                    throw java.io.IOException("response too small to be real ($declared B < $minBytes B)")
-                }
-                val total = declared.takeIf { it > 0 } ?: d.sizeBytes
-                var downloaded = 0L
-                var lastWrite = 0L
-                body.byteStream().use { input ->
-                    out.outputStream().use { output ->
-                        val buf = ByteArray(256 * 1024)
-                        while (true) {
-                            val n = input.read(buf); if (n < 0) break
-                            output.write(buf, 0, n); downloaded += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastWrite > PROGRESS_WRITE_MS) {
-                                lastWrite = now
-                                dao.updateProgress(d.mediaId, d.mediaType, d.season ?: -1, d.episode ?: -1,
-                                    DownloadStatus.DOWNLOADING.name, downloaded, total, out.absolutePath)
-                            }
+        http.newCall(req).execute().use { resp ->
+            val plan = planTransfer(
+                resp.code, have, info?.total ?: 0L, resp.header("Content-Range"), resp.body?.contentLength() ?: -1L,
+            )
+            val append: Boolean
+            val total: Long
+            when (plan) {
+                TransferPlan.AlreadyComplete -> return true
+                TransferPlan.StartOver -> return false
+                is TransferPlan.Reject -> throw SourceRejectedException(plan.reason)
+                is TransferPlan.Retry -> throw IOException(plan.reason)
+                is TransferPlan.Append -> { append = true; total = plan.total }
+                is TransferPlan.WriteFromStart -> { append = false; total = plan.total }
+            }
+            val body = resp.body ?: throw IOException("empty body")
+            // DEAD/PLACEHOLDER GUARD: expired RD links and "configure this addon" placeholders come
+            // back HTTP 200 with an HTML/JSON body — that used to be saved as a 2 MB ".mp4" and
+            // shown as Downloaded. Reject non-media bodies and implausibly small advertised sizes
+            // BEFORE wasting the transfer.
+            val ct = body.contentType()?.toString()?.lowercase() ?: ""
+            if (ct.startsWith("text/") || ct.contains("json") || ct.contains("xml") || ct.contains("html")) {
+                throw SourceRejectedException("non-media response: $ct")
+            }
+            if (total in 1 until minBytes) {
+                throw SourceRejectedException("response too small to be real ($total B < $minBytes B)")
+            }
+            var downloaded = if (append) have else 0L
+            if (!append) out.delete()
+            if (total > 0L) requireSpace(toFetch = 0L, toCopy = total - downloaded)
+            if (!append) {
+                onFileStarted(PartialInfo(url, total, rangeValidator(resp.header("ETag"), resp.header("Last-Modified"))))
+            }
+            val shownTotal = total.takeIf { it > 0L } ?: d.sizeBytes
+            var lastWrite = 0L
+            var sincePause = 0L
+            body.byteStream().use { input ->
+                FileOutputStream(out, append).use { output ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val n = input.read(buf); if (n < 0) break
+                        output.write(buf, 0, n); downloaded += n
+                        // Give way to a stream being watched, like a torrent download does.
+                        sincePause += n
+                        if (sincePause >= PACED_CHUNK_BYTES) {
+                            sincePause = 0L
+                            if (torrentStreamer.isPlaybackDownloading()) delay(PACED_CHUNK_DELAY_MS)
+                        }
+                        val now = System.currentTimeMillis()
+                        if (now - lastWrite > PROGRESS_WRITE_MS) {
+                            lastWrite = now
+                            dao.updateProgress(d.mediaId, d.mediaType, d.season ?: -1, d.episode ?: -1,
+                                DownloadStatus.DOWNLOADING.name, downloaded, shownTotal, out.absolutePath)
                         }
                     }
                 }
-                // ACTUAL-size floor: catches sources that lie in their metadata (advertise 2 GB, deliver
-                // 2 MB) and chunked responses with no Content-Length. Never present junk as Downloaded.
-                if (downloaded < minBytes) {
-                    throw java.io.IOException("downloaded file too small to be real ($downloaded B < $minBytes B)")
-                }
-                dao.updateProgress(d.mediaId, d.mediaType, d.season ?: -1, d.episode ?: -1,
-                    DownloadStatus.COMPLETED.name, downloaded, downloaded, out.absolutePath)
             }
-        } catch (e: Exception) {
-            // Any failure (including the guards above): remove the junk/partial file so a rejected
-            // download can't masquerade in the downloads dir, then let the failover loop try the next.
-            runCatching { out.delete() }
-            throw e
+            if (total > 0L && downloaded < total) throw IOException("connection closed at $downloaded of $total B")
+            // ACTUAL-size floor: catches sources that lie in their metadata (advertise 2 GB, deliver
+            // 2 MB) and chunked responses with no Content-Length. Never present junk as Downloaded.
+            if (downloaded < minBytes) {
+                throw SourceRejectedException("downloaded file too small to be real ($downloaded B < $minBytes B)")
+            }
+            return true
         }
     }
 
@@ -655,6 +927,26 @@ class DownloadManager @Inject constructor(
         /** No bytes for this long = dead/fake swarm → fail the attempt so the failover loop advances
          *  (and releases workLock for the rest of the queue) instead of hanging forever. */
         const val STALL_TIMEOUT_MS = 3L * 60 * 1000
+
+        /** Breather after a network failure, so a flapping connection can't spin the queue. */
+        const val NETWORK_SETTLE_MS = 2_000L
+
+        /** How long delete() waits for its worker to let go of the file. */
+        const val WORKER_STOP_TIMEOUT_MS = 2_000L
+
+        /** Kept free on top of a download, so finishing one never leaves the device full. */
+        const val SPACE_MARGIN_BYTES = 200L * 1024 * 1024
+        const val NOT_ENOUGH_SPACE_NOTE = "Not enough storage. Free up space and retry."
+
+        /** Dropped connections in a row before a direct source is given up. Waits 1, 2, 4, 8, 16 s; real
+         *  progress in between starts the count again. */
+        const val MAX_DIRECT_RETRIES = 5
+        const val DIRECT_RETRY_BASE_MS = 1_000L
+        const val RETRY_RESET_BYTES = 8L * 1024 * 1024
+
+        /** ~1.5 MB/s for a direct download while a torrent is being watched. */
+        const val PACED_CHUNK_BYTES = 256L * 1024
+        const val PACED_CHUNK_DELAY_MS = 170L
 
         /** Cap on the runtime lookup so a hung TMDB call can't pin the download queue's workLock. */
         const val TMDB_LOOKUP_TIMEOUT_MS = 8_000L

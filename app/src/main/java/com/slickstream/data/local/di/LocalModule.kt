@@ -34,9 +34,13 @@ object LocalModule {
                 SlickDatabase.MIGRATION_3_4, SlickDatabase.MIGRATION_4_5,
                 SlickDatabase.MIGRATION_5_6, SlickDatabase.MIGRATION_6_7,
                 SlickDatabase.MIGRATION_7_8, SlickDatabase.MIGRATION_8_9,
+                SlickDatabase.MIGRATION_9_10,
             )
             .fallbackToDestructiveMigration()
             .build()
+
+    @Provides
+    fun provideSyncDao(db: SlickDatabase): com.slickstream.data.local.dao.SyncDao = db.syncDao()
 
     @Provides
     fun provideFavoriteDao(db: SlickDatabase): FavoriteDao = db.favoriteDao()
@@ -67,4 +71,8 @@ abstract class LocalBindsModule {
     @Binds
     @Singleton
     abstract fun bindProfileRepository(impl: ProfileRepositoryImpl): ProfileRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindSyncStore(impl: com.slickstream.data.local.RoomSyncStore): com.slickstream.data.sync.SyncStore
 }

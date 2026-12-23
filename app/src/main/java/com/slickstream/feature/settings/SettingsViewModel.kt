@@ -15,6 +15,7 @@ import com.slickstream.data.settings.SubtitleStyle
 import com.slickstream.data.settings.UiDensity
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +36,7 @@ class SettingsViewModel @Inject constructor(
     private val repo: SettingsRepository,
     private val torrentStreamer: TorrentStreamer,
     private val firebaseSync: FirebaseSync,
+    private val syncCoordinator: com.slickstream.data.sync.LibrarySyncCoordinator,
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = repo.settings.stateIn(
@@ -53,7 +55,9 @@ class SettingsViewModel @Inject constructor(
     /** Run the live sync self-test (auth + Firestore round-trip) and surface the human-readable result. */
     fun testSync() {
         _syncDiagnostic.value = "Testing cloud sync…"
-        viewModelScope.launch { _syncDiagnostic.value = firebaseSync.diagnose() }
+        viewModelScope.launch { 
+            _syncDiagnostic.value = firebaseSync.diagnose() + "\n\n" + syncCoordinator.status()
+        }
     }
 
     fun dismissSyncDiagnostic() { _syncDiagnostic.value = null }
@@ -111,5 +115,11 @@ class SettingsViewModel @Inject constructor(
         repo.setLiveCalibration(scale, offsetX, offsetY)
 
     fun commitScreenCalibration(scale: Float, offsetX: Float, offsetY: Float) =
-        viewModelScope.launch { repo.commitScreenCalibration(scale, offsetX, offsetY) }
+        viewModelScope.launch {
+            // The screen closes right after this call, so the write must outlive this ViewModel.
+            withContext(NonCancellable) { repo.commitScreenCalibration(scale, offsetX, offsetY) }
+        }
+
+    /** The saved settings read from disk. [settings] starts on defaults, which must never be written back. */
+    suspend fun savedSettings(): AppSettings = repo.current()
 }

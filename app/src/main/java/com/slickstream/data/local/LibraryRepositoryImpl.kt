@@ -8,13 +8,16 @@ import com.slickstream.core.model.WatchHistoryItem
 import com.slickstream.core.repository.LibraryRepository
 import com.slickstream.core.repository.ProfileRepository
 import com.slickstream.data.local.dao.FavoriteDao
+import com.slickstream.data.local.dao.SyncDao
 import com.slickstream.data.local.dao.WatchHistoryDao
 import com.slickstream.data.local.entity.FavoriteEntity
 import com.slickstream.data.local.entity.WatchHistoryEntity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -33,14 +36,17 @@ class LibraryRepositoryImpl @Inject constructor(
     private val favoriteDao: FavoriteDao,
     private val watchHistoryDao: WatchHistoryDao,
     private val profileRepository: ProfileRepository,
+    private val syncDao: SyncDao,
 ) : LibraryRepository {
 
     // --- Favourites ---
 
     override fun observeFavorites(): Flow<List<FavoriteItem>> =
-        profileRepository.activeProfileId.flatMapLatest { pid ->
-            favoriteDao.observeAll(pid).map { rows -> rows.map(FavoriteEntity::toFavoriteItem) }
-        }
+        profileRepository.storedProfileId.flatMapLatest { pid ->
+            favoriteDao.observeAll(pid)
+                .distinctUntilChanged()
+                .map { rows -> rows.map(FavoriteEntity::toFavoriteItem) }
+        }.flowOn(Dispatchers.Default)
 
     override suspend fun isFavorite(id: Int, type: MediaType): Boolean {
         val pid = profileRepository.currentProfileId()
@@ -48,33 +54,31 @@ class LibraryRepositoryImpl @Inject constructor(
     }
 
     override fun observeIsFavorite(id: Int, type: MediaType): Flow<Boolean> =
-        profileRepository.activeProfileId.flatMapLatest { pid ->
+        profileRepository.storedProfileId.flatMapLatest { pid ->
             favoriteDao.observeIsFavorite(id, type, pid)
         }.distinctUntilChanged()
 
     override suspend fun toggleFavorite(item: MediaItem) {
         val pid = profileRepository.currentProfileId()
-        if (favoriteDao.isFavorite(item.id, item.mediaType, pid)) {
-            favoriteDao.deleteById(item.id, item.mediaType, pid)
-        } else {
-            favoriteDao.upsert(
-                FavoriteEntity.from(item, addedAt = System.currentTimeMillis(), profileId = pid),
-            )
-        }
+        syncDao.toggleFavorite(
+            FavoriteEntity.from(item, addedAt = System.currentTimeMillis(), profileId = pid),
+        )
     }
 
     // --- Watch history / continue watching ---
 
     override fun observeHistory(): Flow<List<WatchHistoryItem>> =
-        profileRepository.activeProfileId.flatMapLatest { pid ->
-            watchHistoryDao.observeAll(pid).map { rows -> rows.map(WatchHistoryEntity::toWatchHistoryItem) }
-        }
+        profileRepository.storedProfileId.flatMapLatest { pid ->
+            watchHistoryDao.observeAll(pid)
+                .distinctUntilChanged()
+                .map { rows -> rows.map(WatchHistoryEntity::toWatchHistoryItem) }
+        }.flowOn(Dispatchers.Default) // a long history is too much mapping for the collector's (main) thread
 
     override suspend fun saveProgress(item: MediaItem, progress: PlaybackProgress) {
         // UPSERT always — even a finished episode persists (as 'watched'). The "Continue watching"
         // rail filters finished rows out downstream (HomeViewModel), so it isn't shown there.
         val pid = profileRepository.currentProfileId()
-        watchHistoryDao.upsert(
+        syncDao.saveLocalProgress(
             WatchHistoryEntity.from(item, progress, addedAt = System.currentTimeMillis(), profileId = pid),
         )
     }
@@ -100,13 +104,13 @@ class LibraryRepositoryImpl @Inject constructor(
     override suspend fun removeFromHistory(id: Int, type: MediaType) {
         // Remove the whole title (all episodes) from history.
         val pid = profileRepository.currentProfileId()
-        watchHistoryDao.deleteAllForMedia(id, type, pid)
+        syncDao.deleteTitle(id, type, pid, System.currentTimeMillis())
     }
 
     override suspend fun clearHistory() {
         // Clears only the active profile's history.
         val pid = profileRepository.currentProfileId()
-        watchHistoryDao.clear(pid)
+        syncDao.clearHistory(pid, System.currentTimeMillis())
     }
 
     override suspend fun markWatched(item: MediaItem, season: Int?, episode: Int?) {
@@ -122,80 +126,19 @@ class LibraryRepositoryImpl @Inject constructor(
             durationMs = WATCHED_SENTINEL_MS,
             updatedAt = now,
         )
-        watchHistoryDao.upsert(WatchHistoryEntity.from(item, progress, addedAt = now, profileId = pid))
+        syncDao.saveLocalProgress(WatchHistoryEntity.from(item, progress, addedAt = now, profileId = pid), explicit = true)
     }
 
     override suspend fun markUnwatched(item: MediaItem, season: Int?, episode: Int?) {
         val pid = profileRepository.currentProfileId()
-        watchHistoryDao.deleteEpisode(
+        syncDao.deleteEpisode(
             item.id,
             item.mediaType,
             season ?: WatchHistoryEntity.NO_KEY,
             episode ?: WatchHistoryEntity.NO_KEY,
             pid,
+            System.currentTimeMillis(),
         )
-    }
-
-    // --- Cross-profile sync surface ---
-    // These take/return an EXPLICIT profileId so cloud sync can mirror every profile's library keyed
-    // by its origin profile, never the active one. The UI never calls these.
-
-    override suspend fun allFavoritesForSync(): List<Pair<String, FavoriteItem>> =
-        favoriteDao.getAllAcrossProfiles().map { it.profileId to it.toFavoriteItem() }
-
-    override fun observeAllFavoritesForSync(): Flow<List<Pair<String, FavoriteItem>>> =
-        favoriteDao.observeAllAcrossProfiles()
-            .map { rows -> rows.map { it.profileId to it.toFavoriteItem() } }
-
-    override suspend fun isFavoriteInProfile(profileId: String, id: Int, type: MediaType): Boolean =
-        favoriteDao.isFavorite(id, type, profileId)
-
-    override suspend fun addFavoriteForProfile(profileId: String, item: MediaItem) {
-        // UPSERT (not toggle): an item arriving from another device must be added, never removed.
-        favoriteDao.upsert(
-            FavoriteEntity.from(item, addedAt = System.currentTimeMillis(), profileId = profileId),
-        )
-    }
-
-    override suspend fun allHistoryForSync(): List<Triple<String, MediaItem, PlaybackProgress>> =
-        watchHistoryDao.getAllAcrossProfiles()
-            .map { Triple(it.profileId, it.toMediaItem(), it.toPlaybackProgress()) }
-
-    override fun observeAllHistoryForSync(): Flow<List<Triple<String, MediaItem, PlaybackProgress>>> =
-        watchHistoryDao.observeAllAcrossProfiles()
-            .map { rows -> rows.map { Triple(it.profileId, it.toMediaItem(), it.toPlaybackProgress()) } }
-
-    override suspend fun getProgressForProfile(
-        profileId: String,
-        id: Int,
-        type: MediaType,
-        season: Int?,
-        episode: Int?,
-    ): PlaybackProgress? =
-        watchHistoryDao
-            .getByEpisode(
-                id,
-                type,
-                season ?: WatchHistoryEntity.NO_KEY,
-                episode ?: WatchHistoryEntity.NO_KEY,
-                profileId,
-            )
-            ?.toPlaybackProgress()
-
-    override suspend fun saveProgressForProfile(
-        profileId: String,
-        item: MediaItem,
-        progress: PlaybackProgress,
-    ) {
-        watchHistoryDao.upsertIfNewer(
-            WatchHistoryEntity.from(item, progress, addedAt = System.currentTimeMillis(), profileId = profileId),
-        )
-    }
-
-    override suspend fun reassignProfile(fromId: String, toId: String) {
-        if (fromId == toId) return
-        favoriteDao.reassignProfile(fromId, toId)
-        watchHistoryDao.reassignProfile(fromId, toId)
     }
 
     private companion object {

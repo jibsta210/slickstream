@@ -64,6 +64,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
@@ -99,6 +101,17 @@ fun LivePlayerScreen(
     val floating = rememberIsInPipMode()
 
     com.slickstream.feature.player.KeepScreenOn(enabled = sessions.isNotEmpty())
+
+    // Hold every tile while off screen. A floating window is only paused, not stopped, so it plays on.
+    LifecycleStartEffect(viewModel) {
+        viewModel.onForegrounded()
+        onStopOrDispose { viewModel.onBackgrounded() }
+    }
+    // Expanding the floating window doesn't stop and start us, but should undo a pause for another app.
+    LifecycleResumeEffect(viewModel) {
+        viewModel.resumeAudio()
+        onPauseOrDispose { }
+    }
 
     var menuForId by remember { mutableStateOf<Int?>(null) }
     var feedSwitchForId by remember { mutableStateOf<Int?>(null) }

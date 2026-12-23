@@ -13,6 +13,7 @@ import com.slickstream.core.repository.CatalogRepository
 import com.slickstream.core.repository.LibraryRepository
 import com.slickstream.core.repository.SourceRepository
 import com.slickstream.core.repository.TorrentStreamer
+import com.slickstream.feature.player.LocalAudioFocus
 import com.slickstream.feature.sports.SportCategory
 import com.slickstream.feature.sports.SportEvent
 import com.slickstream.feature.sports.SportsRepository
@@ -86,6 +87,10 @@ class LivePlayerViewModel @Inject constructor(
             .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, true)
 
     private var nextId = 0
+    private var inBackground = false
+
+    /** Held for a call, another media app or unplugged headphones. */
+    private var heldForAudio = false
     private val scopes = mutableMapOf<Int, CoroutineScope>()
 
     // --- The "Add" browser -----------------------------------------------------------------------
@@ -118,6 +123,13 @@ class LivePlayerViewModel @Inject constructor(
 
     private val _picker = MutableStateFlow<Picker?>(null)
     val picker: StateFlow<Picker?> = _picker.asStateFlow()
+
+    /** One focus for the whole screen: tiles asking for their own would silence each other. */
+    private val audioFocus = LocalAudioFocus(
+        context = appContext,
+        onPause = { holdForAudio(true) },
+        onResume = { holdForAudio(false) },
+    )
 
     init {
         val mediaSeed = holder.consumeMediaSeed()
@@ -180,6 +192,7 @@ class LivePlayerViewModel @Inject constructor(
 
     fun expand(id: Int) {
         if (_sessions.value.none { it.id == id }) return
+        resumeAudio()
         _expandedId.value = id
         _audibleId.value = id
         applyPolicy()
@@ -198,6 +211,7 @@ class LivePlayerViewModel @Inject constructor(
         val list = _sessions.value
         val target = list.firstOrNull { it.id == id } ?: return
         if (list.firstOrNull()?.id == id) return
+        resumeAudio()
         _sessions.value = listOf(target) + list.filter { it.id != id }
         // You promoted it to the big picture — you want to hear it.
         _audibleId.value = id
@@ -209,13 +223,15 @@ class LivePlayerViewModel @Inject constructor(
         if (_sessions.value.none { it.id == id }) return
         _audibleId.value = id
         applyPolicy()
+        resumeAudio()
     }
 
     fun switchFeed(id: Int, index: Int) {
+        resumeAudio()
         (_sessions.value.firstOrNull { it.id == id } as? LiveSession)?.switchTo(index)
     }
 
-    fun retry(id: Int) { _sessions.value.firstOrNull { it.id == id }?.retry() }
+    fun retry(id: Int) { resumeAudio(); _sessions.value.firstOrNull { it.id == id }?.retry() }
 
     fun removeSession(id: Int) {
         val list = _sessions.value
@@ -229,7 +245,38 @@ class LivePlayerViewModel @Inject constructor(
         applyPolicy()
     }
 
+    /** Left the screen (Home, closed floating window, TV asleep). The floating window itself doesn't count. */
+    fun onBackgrounded() = setBackgrounded(true)
+
+    fun onForegrounded() = setBackgrounded(false)
+
+    private fun setBackgrounded(value: Boolean) {
+        inBackground = value
+        if (value) {
+            audioFocus.release()
+            applyHold()
+        } else {
+            resumeAudio()
+        }
+    }
+
+    /** On screen and wanting sound: after returning, or after any action that follows an interruption. */
+    fun resumeAudio() {
+        if (!inBackground) holdForAudio(!audioFocus.acquire())
+    }
+
+    private fun holdForAudio(value: Boolean) {
+        heldForAudio = value
+        applyHold()
+    }
+
+    private fun applyHold() {
+        _sessions.value.forEach { it.setBackgrounded(inBackground || heldForAudio) }
+    }
+
     private fun addSession(session: TileSession) {
+        resumeAudio()
+        session.setBackgrounded(inBackground || heldForAudio)   // the add may finish loading after the app left the screen
         _sessions.value = _sessions.value + session
         when (session) {
             is LiveSession -> session.start()
@@ -352,6 +399,7 @@ class LivePlayerViewModel @Inject constructor(
     fun closePicker() { _picker.value = null }
 
     override fun onCleared() {
+        audioFocus.release()
         _sessions.value.forEach { it.release() }
         _sessions.value = emptyList()
         super.onCleared()

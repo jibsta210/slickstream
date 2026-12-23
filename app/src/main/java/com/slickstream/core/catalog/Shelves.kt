@@ -204,11 +204,17 @@ object Shelves {
      * than [MIN_ROW] titles are dropped (a 3-item row looks broken); rows cap at [MAX_ROW].
      */
     fun dedupe(rows: List<Pair<Shelf, List<MediaItem>>>, alreadyShown: Set<String> = emptySet()): List<Pair<Shelf, List<MediaItem>>> {
-        val seen = HashSet(alreadyShown)
-        return rows.mapNotNull { (shelf, items) ->
-            val fresh = items.filter { seen.add(key(it)) }.take(MAX_ROW)
-            fresh.takeIf { it.size >= MIN_ROW }?.let { shelf to it }
-        }
+        val page = Deduper(alreadyShown)
+        return rows.mapNotNull { (shelf, items) -> page.fresh(items)?.let { shelf to it } }
+    }
+
+    /** [dedupe] one shelf at a time, for a page whose rows arrive one after another. */
+    class Deduper(alreadyShown: Set<String> = emptySet()) {
+        private val seen = HashSet(alreadyShown)
+
+        /** The titles of the next shelf that aren't on the page yet, or null when too few remain. */
+        fun fresh(items: List<MediaItem>): List<MediaItem>? =
+            items.filter { seen.add(key(it)) }.take(MAX_ROW).takeIf { it.size >= MIN_ROW }
     }
 
     fun key(item: MediaItem): String = "${item.mediaType.name}:${item.id}"

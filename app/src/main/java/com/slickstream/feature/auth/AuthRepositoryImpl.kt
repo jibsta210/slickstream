@@ -26,6 +26,9 @@ import com.slickstream.core.model.UserProfile
 import com.slickstream.core.repository.AuthRepository
 import com.slickstream.data.sync.FirebaseSync
 import com.slickstream.data.sync.LibrarySyncCoordinator
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,6 +57,9 @@ class AuthRepositoryImpl @Inject constructor(
     private val _currentUser = MutableStateFlow<UserProfile?>(null)
     override val currentUser: StateFlow<UserProfile?> = _currentUser.asStateFlow()
 
+    private val _needsSignInToSync = MutableStateFlow(false)
+    override val needsSignInToSync: StateFlow<Boolean> = _needsSignInToSync.asStateFlow()
+
     /**
      * Launch the Google credential flow. Requires an [Activity] so Credential Manager can show
      * its system UI. On success the resolved [UserProfile] is persisted and pushed to
@@ -75,17 +81,9 @@ class AuthRepositoryImpl @Inject constructor(
             val googleCredential = response.asGoogleIdCredential()
                 ?: return DataResult.Error("Couldn't read your Google account. Please try again.")
 
-            // Exchange the Google ID token for a Firebase session so favourites/history/profiles sync.
-            // Capture the uid: only START sync once Firebase actually keyed us (otherwise onSignedIn()
-            // early-returns on a null uid and NOTHING ever syncs while the UI claims "signed in").
-            val uid = runCatching { firebaseSync.signInWithGoogle(googleCredential.idToken) }.getOrNull()
-
-            val profile = googleCredential.toUserProfile()
-            persist(profile)
-            _currentUser.value = profile
-            // Phone may run local-only when Firebase isn't configured; start cross-device sync only with a uid.
-            if (uid != null) syncCoordinator.onSignedIn()
-            DataResult.Success(profile)
+            completeSignIn(googleCredential.idToken, googleCredential.toUserProfile()) { why ->
+                "Couldn't connect your account for sync$why. Please try again."
+            }
         } catch (e: GetCredentialCancellationException) {
             DataResult.Error("Sign-in was cancelled.", e)
         } catch (e: NoCredentialException) {
@@ -97,6 +95,8 @@ class AuthRepositoryImpl @Inject constructor(
             DataResult.Error("Couldn't verify your Google account. Please try again.", e)
         } catch (e: GetCredentialException) {
             DataResult.Error("Google sign-in failed. Please try again.", e)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             DataResult.Error(e.message ?: "Google sign-in failed. Please try again.", e)
         }
@@ -110,22 +110,38 @@ class AuthRepositoryImpl @Inject constructor(
         val profile = profileFromIdToken(idToken)
             ?: return DataResult.Error("Couldn't verify your Google account. Please try again.")
         return try {
-            val uid = runCatching { firebaseSync.signInWithGoogle(idToken) }.getOrNull()
-            persist(profile)
-            _currentUser.value = profile
-            if (uid != null) {
-                syncCoordinator.onSignedIn()
-            } else if (firebaseSync.isAvailable) {
-                // TV pairing exists ONLY to enable sync. If the Firebase exchange failed, surface a real
-                // failure instead of a false "Success" that silently never syncs ("TV paired but nothing
-                // syncs"). Include the EXACT Firebase error so the cause is visible on the TV too.
-                val why = firebaseSync.lastSignInError()?.let { " ($it)" } ?: ""
-                return DataResult.Error("Couldn't link this TV for sync$why. Please try pairing again.")
+            completeSignIn(idToken, profile) { why ->
+                "Couldn't link this TV for sync$why. Please try pairing again."
             }
-            DataResult.Success(profile)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             DataResult.Error(e.message ?: "Google sign-in failed. Please try again.", e)
         }
+    }
+
+    /**
+     * Exchange the Google ID token for a Firebase session, then store the account and start sync.
+     *
+     * A failed exchange is a failed sign-in, and nothing is stored: a "signed in" account without a
+     * Firebase session never syncs. [failure] gets the exact Firebase error so the cause is visible.
+     * Only a build with no Firebase config signs in local-only.
+     */
+    private suspend fun completeSignIn(
+        idToken: String,
+        profile: UserProfile,
+        failure: (why: String) -> String,
+    ): DataResult<UserProfile> {
+        val uid = firebaseSync.signInWithGoogle(idToken)
+        currentCoroutineContext().ensureActive()
+        if (uid == null && firebaseSync.isAvailable) {
+            return DataResult.Error(failure(firebaseSync.lastSignInError()?.let { " ($it)" }.orEmpty()))
+        }
+        persist(profile)
+        _currentUser.value = profile
+        _needsSignInToSync.value = false
+        if (uid != null) syncCoordinator.onSignedIn()
+        return DataResult.Success(profile)
     }
 
     /** Fetch a fresh Google ID token for the current account (to hand over to a TV being linked). */
@@ -184,6 +200,7 @@ class AuthRepositoryImpl @Inject constructor(
         syncCoordinator.onSignedOut()
         dataStore.edit { it.remove(KEY_USER) }
         _currentUser.value = null
+        _needsSignInToSync.value = false
     }
 
     /** Re-hydrate [currentUser] from DataStore (no UI). Safe to call repeatedly. */
@@ -191,8 +208,11 @@ class AuthRepositoryImpl @Inject constructor(
         val prefs = dataStore.data.firstOrNull() ?: return
         val restored = prefs[KEY_USER]?.let(::decodeUser)
         _currentUser.value = restored
-        // Firebase persists its own session; if it's still signed in, resume cross-device sync.
-        if (restored != null && firebaseSync.uid() != null) syncCoordinator.onSignedIn()
+        // Firebase persists its own session; if it's still signed in, resume cross-device sync. Without
+        // one (an older version kept the account after a failed link) only a new sign-in can fix it.
+        val linked = firebaseSync.uid() != null
+        _needsSignInToSync.value = restored != null && !linked && firebaseSync.isAvailable
+        if (restored != null && linked) syncCoordinator.onSignedIn()
     }
 
     // --- request building -----------------------------------------------------------------

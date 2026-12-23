@@ -2,6 +2,8 @@ package com.slickstream.data.vlc
 
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.videolan.libvlc.LibVLC
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -32,6 +34,14 @@ class VlcEngine @Inject constructor(@ApplicationContext private val context: Con
             "--no-sout-chromecast-audio-passthrough",
         )
         LibVLC(context, opts)
+    }
+
+    /**
+     * Load the engine off the main thread, ahead of a source known to need it. Not for app start: it
+     * costs memory most sessions never use. A failure here surfaces when a player is really built.
+     */
+    suspend fun warm() {
+        withContext(Dispatchers.IO) { runCatching { libVlc } }
     }
 
     fun release() {

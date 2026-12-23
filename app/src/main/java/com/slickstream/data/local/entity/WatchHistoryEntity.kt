@@ -17,6 +17,7 @@ import com.slickstream.core.model.WatchHistoryItem
 @Entity(
     tableName = "watch_history",
     primaryKeys = ["id", "mediaType", "seasonKey", "episodeKey", "profileId"],
+    indices = [androidx.room.Index("profileId", "updatedAt")],
 )
 data class WatchHistoryEntity(
     val id: Int,
@@ -41,6 +42,8 @@ data class WatchHistoryEntity(
     val updatedAt: Long,
     val infoHash: String?,
     val profileId: String,
+    /** Comma-separated TMDB genre ids; feeds the personalised Home row. */
+    @androidx.room.ColumnInfo(defaultValue = "") val genreIds: String = "",
 ) {
     fun toMediaItem(): MediaItem = MediaItem(
         id = id,
@@ -52,6 +55,7 @@ data class WatchHistoryEntity(
         voteAverage = voteAverage,
         releaseDate = releaseDate,
         imdbId = imdbId,
+        genreIds = genreIds.split(',').mapNotNull { it.toIntOrNull() },
     )
 
     fun toPlaybackProgress(): PlaybackProgress = PlaybackProgress(
@@ -100,6 +104,7 @@ data class WatchHistoryEntity(
                 updatedAt = progress.updatedAt,
                 infoHash = progress.infoHash,
                 profileId = profileId,
+                genreIds = item.genreIds.joinToString(","),
             )
     }
 }

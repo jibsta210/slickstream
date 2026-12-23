@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -77,7 +77,6 @@ fun SettingsScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .statusBarsPadding()
                 .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -194,7 +193,8 @@ fun SettingsScreen(
                 ),
             )
             Spacer(Modifier.height(10.dp))
-            SettingsPill("Save source", primary = true) {
+            // Off while empty: saving nothing would erase the source already stored.
+            SettingsPill("Save source", primary = true, enabled = sourceInput.isNotBlank()) {
                 // Accepts a bare RD API token as well as a full URL.
                 viewModel.setDebridToken(sourceInput.trim())
                 sourceInput = ""
@@ -434,16 +434,17 @@ private fun maskSource(url: String): String =
     url.replace(Regex("=[A-Za-z0-9_-]{6,}"), "=••••••")
 
 @Composable
-private fun SettingsPill(label: String, primary: Boolean, onClick: () -> Unit) {
+private fun SettingsPill(label: String, primary: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
     Text(
         text = label,
         style = MaterialTheme.typography.labelLarge,
         fontWeight = FontWeight.SemiBold,
         color = if (primary) Brand.Background else Brand.OnSurface,
         modifier = Modifier
+            .alpha(if (enabled) 1f else 0.4f)
             .clip(RoundedCornerShape(50))
             .background(if (primary) Brand.Violet else Brand.SurfaceVariant)
-            .clickable { onClick() }
+            .clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 16.dp, vertical = 10.dp),
     )
 }

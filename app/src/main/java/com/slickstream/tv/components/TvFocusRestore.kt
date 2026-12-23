@@ -53,6 +53,11 @@ class TvFocusAnchor {
         landedState = true
     }
 
+    /** Drop the old landing report, so an anchor that is used more than once asks again. */
+    fun reset() {
+        landedState = false
+    }
+
     /**
      * Ask for focus until the target CONFIRMS it has it. Delay-first, because the target is composed
      * in the same frame as the caller and an immediate request throws "not initialized".
@@ -117,8 +122,11 @@ class TvFocusTicket internal constructor(
     fun pendingItemFor(row: String): String = if (row == pendingRow) pendingItem else ""
 
     /** Record the tile being opened. Call this on the way OUT, before navigating. */
-    fun record(row: String, item: MediaItem) {
-        write("$row#${tvItemKey(item)}")
+    fun record(row: String, item: MediaItem) = record(row, tvItemKey(item))
+
+    /** Same, for a target that is not a title (a hero button, an episode…). [key] must not contain '#'. */
+    fun record(row: String, key: String) {
+        write("$row#$key")
     }
 
     fun clear() {

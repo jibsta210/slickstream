@@ -265,6 +265,7 @@ private fun MediaImage(
             .apply {
                 if (wide) size(480, 270) else size(360, 540)
             }
+            .crossfade(false) // the app ImageLoader turns it on by default
             .build()
     }
     val painter = rememberAsyncImagePainter(model = request)

@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import com.slickstream.core.model.Profile
 import com.slickstream.core.repository.ProfileRepository
 import com.slickstream.data.local.dao.ProfileDao
+import com.slickstream.data.local.dao.SyncDao
 import com.slickstream.data.local.entity.ProfileEntity
 import com.slickstream.data.local.entity.ProfileEntity.Companion.DEFAULT_PROFILE_ID
 import kotlinx.coroutines.CoroutineScope
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -32,24 +34,28 @@ import javax.inject.Singleton
 @Singleton
 class ProfileRepositoryImpl @Inject constructor(
     private val dao: ProfileDao,
+    private val syncDao: SyncDao,
     private val dataStore: DataStore<Preferences>,
 ) : ProfileRepository {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
-        // Ensure the default profile row exists exactly once.
+        // The seeded default must LOSE to any real edit, so it carries the oldest possible updatedAt:
+        // stamped "now", a fresh install outranked the account's own profile and renamed it back to
+        // "Me" on every device.
         scope.launch {
-            if (dao.count() == 0) {
-                dao.upsert(
-                    ProfileEntity(
-                        id = DEFAULT_PROFILE_ID,
-                        name = "Me",
-                        isKids = false,
-                        colorIndex = 0,
-                        createdAt = System.currentTimeMillis(),
-                    ),
-                )
+            syncDao.seedProfile(
+                ProfileEntity(
+                    id = DEFAULT_PROFILE_ID, name = SEED_NAME, isKids = false, colorIndex = 0,
+                    createdAt = System.currentTimeMillis(), updatedAt = SEED_UPDATED_AT,
+                ),
+            )
+            // Same repair for installs seeded by an older version and never edited since.
+            dao.getById(DEFAULT_PROFILE_ID)?.let {
+                val untouched = it.name == SEED_NAME && !it.isKids && it.colorIndex == 0 &&
+                    it.avatarIndex == 0 && (it.updatedAt == 0L || it.updatedAt == it.createdAt)
+                if (untouched) dao.upsert(it.copy(updatedAt = SEED_UPDATED_AT))
             }
         }
     }
@@ -57,13 +63,16 @@ class ProfileRepositoryImpl @Inject constructor(
     override fun observeProfiles(): Flow<List<Profile>> =
         dao.observeAll().map { rows -> rows.map(ProfileEntity::toProfile) }
 
-    override val activeProfileId: StateFlow<String> =
+    override val storedProfileId: Flow<String> =
         dataStore.data
             .map { it[KEY_ACTIVE_PROFILE] ?: DEFAULT_PROFILE_ID }
-            .stateIn(scope, SharingStarted.Eagerly, DEFAULT_PROFILE_ID)
+            .distinctUntilChanged()
+
+    override val activeProfileId: StateFlow<String> =
+        storedProfileId.stateIn(scope, SharingStarted.Eagerly, DEFAULT_PROFILE_ID)
 
     override val activeProfile: StateFlow<Profile?> =
-        combine(activeProfileId, observeProfiles()) { id, profiles ->
+        combine(storedProfileId, observeProfiles()) { id, profiles ->
             profiles.firstOrNull { it.id == id }
                 ?: profiles.firstOrNull { it.id == DEFAULT_PROFILE_ID }
                 ?: profiles.firstOrNull()
@@ -100,28 +109,16 @@ class ProfileRepositoryImpl @Inject constructor(
     override suspend fun deleteProfile(profileId: String) {
         // The default profile is permanent.
         if (profileId == DEFAULT_PROFILE_ID) return
-        dao.deleteById(profileId)
+        syncDao.deleteProfile(profileId, System.currentTimeMillis())
         // If we just deleted the active profile, fall back to the default.
         if (currentProfileId() == profileId) {
             setActiveProfile(DEFAULT_PROFILE_ID)
         }
     }
 
-    override suspend fun allProfiles(): List<Profile> =
-        dao.getAll().map(ProfileEntity::toProfile)
-
-    override suspend fun upsertFromSync(profile: Profile) {
-        // Last-write-wins: only adopt the incoming profile if it's NEWER than (or equal to) our local
-        // copy, so a rename pulled from another device isn't clobbered by a stale local row, and an echo
-        // of our own push (same updatedAt) is a harmless no-op. The active profile id (DataStore) is
-        // left untouched, so a profile pulled from another device never hijacks the current selection.
-        val existing = dao.getById(profile.id)?.toProfile()
-        if (existing == null || profile.updatedAt >= existing.updatedAt) {
-            dao.upsert(ProfileEntity.from(profile))
-        }
-    }
-
     private companion object {
+        const val SEED_NAME = "Me"
+        const val SEED_UPDATED_AT = 1L
         val KEY_ACTIVE_PROFILE = stringPreferencesKey("active_profile_id")
     }
 }

@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,8 +36,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -45,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
@@ -56,6 +60,11 @@ import com.slickstream.feature.sports.SportCategory
 import com.slickstream.feature.sports.SportEvent
 import com.slickstream.feature.sports.SportStream
 import com.slickstream.feature.sports.SportsViewModel
+import com.slickstream.tv.components.TvFocusAnchor
+import com.slickstream.tv.components.TvPillButton
+import com.slickstream.tv.components.bringItemIntoComposition
+import com.slickstream.tv.components.rememberTvThumbnail
+import com.slickstream.tv.components.tvFocusAnchor
 import com.slickstream.ui.theme.Brand
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -74,6 +83,11 @@ fun TvSportsScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val sheet by viewModel.sheet.collectAsStateWithLifecycle()
 
+    LifecycleResumeEffect(viewModel) {
+        viewModel.refreshIfStale()
+        onPauseOrDispose { }
+    }
+
     // RETURNING FROM THE PLAYER. This screen leaves composition while the player is on top, so it is
     // rebuilt from scratch on the way back and every `remember` is already gone — which is why focus
     // used to land back at the top of the screen (and, when the chip request lost its race, on the nav
@@ -91,8 +105,8 @@ fun TvSportsScreen(
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(
-            // Outer pad trimmed — the screen-wide overscan inset in TvApp supplies the safe margin.
-            modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 4.dp),
+            // TvApp applies no inset; the top and right edges need their own overscan margin.
+            modifier = Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 27.dp),
         ) {
             Text(
                 text = "Live Sports",
@@ -143,7 +157,12 @@ fun TvSportsScreen(
                 TvStreamPanel(
                     sheet = s,
                     onSelect = { stream -> viewModel.prepareToPlay(s, stream); onOpenPlayer() },
-                    onClose = viewModel::dismissStreams,
+                    // The focused feed goes away with the panel, so send the cursor back to the game.
+                    // Not done when a feed is played: the player takes over then.
+                    onClose = {
+                        viewModel.dismissStreams()
+                        restoreTarget = viewModel.lastFocusedEventId
+                    },
                 )
             }
         }
@@ -237,7 +256,7 @@ private fun TvSportsChips(
                 ) {
                     if (c.logoUrl != null) {
                         AsyncImage(
-                            model = c.logoUrl,
+                            model = rememberTvThumbnail(c.logoUrl, 96, 96),
                             contentDescription = null,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.size(26.dp),
@@ -270,7 +289,11 @@ private fun TvEventList(
         events.isEmpty() -> {
             // Nothing to restore onto — release the chip row so the screen is not left unfocusable.
             LaunchedEffect(restoreEventId) { if (restoreEventId != null) onRestoreResolved(false) }
-            TvCenteredMessage(error ?: "No events scheduled here right now.")
+            // No button here: pressing OK on the sport's own tab retries, and focus never has to move.
+            TvCenteredMessage(
+                error?.let { "$it\nPress OK on the sport above to reload it." }
+                    ?: "No events scheduled here right now.",
+            )
         }
         else -> {
             val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
@@ -297,8 +320,9 @@ private fun TvEventList(
                     return@LaunchedEffect
                 }
                 // A LazyVerticalGrid does not compose off-screen items, so an un-scrolled requester
-                // belongs to no node and the request is dropped on the floor.
-                runCatching { gridState.scrollToItem(restoreIndex) }
+                // belongs to no node and the request is dropped on the floor. Scrolls only when needed,
+                // or the grid would jump every time the feed panel closes.
+                gridState.bringItemIntoComposition(restoreIndex)
                 repeat(12) {
                     runCatching { restoreFocus.requestFocus() }
                     kotlinx.coroutines.delay(40)
@@ -372,7 +396,7 @@ private fun TvEventCard(
                 contentAlignment = Alignment.Center,
             ) {
                 if (event.posterUrl != null) {
-                    AsyncImage(model = event.posterUrl, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                    AsyncImage(model = rememberTvThumbnail(event.posterUrl, 320, 180), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                 }
             }
             Spacer(Modifier.width(14.dp))
@@ -406,6 +430,7 @@ private fun LiveBadge() {
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun TvStreamPanel(
     sheet: SportsViewModel.StreamSheet,
@@ -413,24 +438,22 @@ private fun TvStreamPanel(
     onClose: () -> Unit,
 ) {
     BackHandler(enabled = true) { onClose() }
-    val firstFocus = remember { FocusRequester() }
-    // Land focus on the panel's first target ONCE, the moment its content settles (loading -> list /
-    // error), so the remote always has a target. The didFocus guard stops it re-grabbing on every later
-    // state tick (which yanked focus away mid-navigation).
-    var didFocus by remember { mutableStateOf(false) }
-    LaunchedEffect(sheet.loading, sheet.streams.size, sheet.error) {
-        if (!didFocus && !sheet.loading) {
-            repeat(10) {
-                kotlinx.coroutines.delay(40)
-                if (runCatching { firstFocus.requestFocus() }.isSuccess) { didFocus = true; return@LaunchedEffect }
-            }
-        }
+    // Close holds focus while the feeds load (and when there are none), then the first feed takes it.
+    // Keyed only on that switch, so later state ticks can't yank focus away mid-navigation.
+    val closeAnchor = remember { TvFocusAnchor() }
+    val firstFeedAnchor = remember { TvFocusAnchor() }
+    val hasFeeds = !sheet.loading && sheet.streams.isNotEmpty()
+    LaunchedEffect(hasFeeds) {
+        (if (hasFeeds) firstFeedAnchor else closeAnchor).requestUntilFocused()
     }
     Column(
         modifier = Modifier
             .fillMaxHeight()
             .width(440.dp)
             .background(Color(0xF2101019))
+            // The event grid is right behind this panel: keep the D-pad inside until it closes.
+            .focusProperties { exit = { FocusRequester.Cancel } }
+            .focusGroup()
             .padding(28.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
@@ -439,15 +462,12 @@ private fun TvStreamPanel(
             sheet.loading -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
                 androidx.compose.material3.CircularProgressIndicator(color = Brand.Violet, strokeWidth = 3.dp, modifier = Modifier.size(30.dp))
             }
-            sheet.error != null && sheet.streams.isEmpty() -> {
+            sheet.error != null && sheet.streams.isEmpty() ->
                 Text(sheet.error, style = MaterialTheme.typography.bodyLarge, color = Brand.OnSurfaceDim)
-                Spacer(Modifier.height(8.dp))
-                androidx.tv.material3.Button(
-                    onClick = onClose,
-                    modifier = Modifier.focusRequester(firstFocus),
-                ) { Text("Close") }
-            }
-            else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            else -> LazyColumn(
+                modifier = Modifier.weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 itemsIndexed(sheet.streams, key = { _, s -> s.id }) { index, stream ->
                     val shape = RoundedCornerShape(12.dp)
                     Surface(
@@ -463,13 +483,16 @@ private fun TvStreamPanel(
                             focusedBorder = Border(androidx.compose.foundation.BorderStroke(3.dp, Brand.Violet), shape = shape),
                         ),
                         scale = ClickableSurfaceDefaults.scale(scale = 1f, focusedScale = 1.03f),
-                        modifier = if (index == 0) Modifier.fillMaxWidth().focusRequester(firstFocus) else Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .tvFocusAnchor(firstFeedAnchor.takeIf { index == 0 }),
                     ) {
                         Text(stream.label, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(14.dp))
                     }
                 }
             }
         }
+        TvPillButton(label = "Close", onClick = onClose, focusAnchor = closeAnchor)
     }
 }
 

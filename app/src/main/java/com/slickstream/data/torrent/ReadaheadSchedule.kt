@@ -78,4 +78,8 @@ object ReadaheadSchedule {
         val from = armedLast + 1
         return if (from > windowLast) null else from..windowLast
     }
+
+    /** Pieces only an abandoned read was waiting for: those of [range] that nothing in [stillWanted] covers. */
+    fun abandonedPieces(range: IntRange, stillWanted: List<IntRange>): List<Int> =
+        range.filter { piece -> stillWanted.none { piece in it } }
 }

@@ -39,7 +39,8 @@ import com.slickstream.ui.theme.Brand
  * then the catalog rows (Trending, Popular Movies, Popular TV, Top Rated, New & Upcoming).
  *
  * @param onMediaClick open the details screen for a card.
- * @param onPlayClick start playback directly (hero "Play" / resume a continue-watching item).
+ * @param onPlayClick play a title from the start (hero "Play" on something never watched).
+ * @param onResumeClick play the exact episode or film position a history row points at.
  */
 @Composable
 fun HomeScreen(
@@ -49,6 +50,7 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
     onOpenDownloads: () -> Unit = {},
     viewModel: HomeViewModel = hiltViewModel(),
+    heroPlayViewModel: HeroPlayViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val hasDownloads by viewModel.hasDownloads.collectAsStateWithLifecycle()
@@ -82,7 +84,7 @@ fun HomeScreen(
             HomeContent(
                 state = state,
                 onMediaClick = onMediaClick,
-                onPlayClick = onPlayClick,
+                onHeroPlay = { heroPlayViewModel.play(it, onPlayClick, onResumeClick, onMediaClick) },
                 onResumeClick = onResumeClick,
                 modifier = modifier.fillMaxSize(),
             )
@@ -94,7 +96,7 @@ fun HomeScreen(
 private fun HomeContent(
     state: HomeUiState,
     onMediaClick: (MediaItem) -> Unit,
-    onPlayClick: (MediaItem) -> Unit,
+    onHeroPlay: (MediaItem) -> Unit,
     onResumeClick: (WatchHistoryItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -144,6 +146,15 @@ private fun HomeContent(
         { item -> newEpisodeById[item.mediaType to item.id]?.let(onResumeClick) }
     }
 
+    // The rails already know the next episode of a show; anything else is looked up in the library.
+    val onPlayHero: (MediaItem) -> Unit = remember(historyByMediaId, newEpisodeById, onResumeClick, onHeroPlay) {
+        { item ->
+            val key = item.mediaType to item.id
+            val upNext = if (item.mediaType == MediaType.TV) historyByMediaId[key] ?: newEpisodeById[key] else null
+            if (upNext != null) onResumeClick(upNext) else onHeroPlay(item)
+        }
+    }
+
     LazyColumn(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(20.dp),
@@ -153,7 +164,7 @@ private fun HomeContent(
             item(key = "hero") {
                 HeroBanner(
                     item = featured,
-                    onPlay = onPlayClick,
+                    onPlay = onPlayHero,
                     onDetails = onMediaClick,
                 )
             }

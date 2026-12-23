@@ -87,6 +87,17 @@ class VlcPlayer(
     // --- Mutable player state, all read back in getState() ---
     private var playWhenReadyField: Boolean = false
     private var pendingCastAudioTrackId: Int? = null
+
+    // --- External subtitles (see [setSubtitle]); all reset with each media item ---
+    private var subtitleRequested = false
+    private var wantedSubtitle: String? = null
+    /** Tracks can only be added or chosen once libVLC has opened the stream. */
+    private var streamOpened = false
+    /** Files handed to libVLC whose track hasn't shown up yet, oldest first. */
+    private val loadingSubtitles = mutableListOf<String>()
+    /** File -> libVLC track id, so going back to a language doesn't add it twice. */
+    private val subtitleTrackIds = mutableMapOf<String, Int>()
+    private var knownSpuIds: Set<Int> = emptySet()
     private var mediaItemField: MediaItem? = null
     private var positionMs: Long = 0L
     private var durationMs: Long = C.TIME_UNSET
@@ -158,6 +169,8 @@ class VlcPlayer(
                         }
                     }
                     onAudioTracksChanged?.invoke()
+                } else if (esType == IMedia.Track.Type.Text && type == MediaPlayer.Event.ESAdded) {
+                    onSubtitleTrackAdded()
                 }
                 return   // no Media3 state changed — don't invalidate
             }
@@ -184,6 +197,10 @@ class VlcPlayer(
                 playbackStateField = Player.STATE_READY
                 isLoadingField = false
                 applyPendingSeek()
+                if (!streamOpened) {
+                    streamOpened = true
+                    if (subtitleRequested) applySubtitle()
+                }
             }
 
             MediaPlayer.Event.Paused -> {
@@ -342,6 +359,12 @@ class VlcPlayer(
         val item = mediaItems.firstOrNull()
         mediaItemField = item
         pendingCastAudioTrackId = null
+        subtitleRequested = false
+        wantedSubtitle = null
+        streamOpened = false
+        loadingSubtitles.clear()
+        subtitleTrackIds.clear()
+        knownSpuIds = emptySet()
         // A NEW media item has painted nothing yet, so the anti-"blue box" black backing is earned
         // again for this source (see [hasRenderedFrame] / [doAttach]).
         hasRenderedFrame = false
@@ -513,6 +536,58 @@ class VlcPlayer(
             Log.w(TAG, "setAudioTrack($id) failed", it)
             false
         }
+
+    // ---------------------------------------------------------------------
+    // Subtitles
+    // ---------------------------------------------------------------------
+
+    /**
+     * Show the subtitle file at [url], or none (null, which also turns off a track inside the video).
+     * Call after setting the media item; it is applied as soon as the stream has opened.
+     */
+    fun setSubtitle(url: String?) {
+        if (subtitleRequested && wantedSubtitle == url) return
+        subtitleRequested = true
+        wantedSubtitle = url
+        if (streamOpened) applySubtitle()
+    }
+
+    private fun applySubtitle() {
+        val url = wantedSubtitle
+        val knownId = url?.let { subtitleTrackIds[it] }
+        when {
+            url == null -> selectSpuTrack(-1)
+            knownId != null -> selectSpuTrack(knownId)
+            url in loadingSubtitles -> Unit   // selected when its track appears
+            else -> {
+                if (loadingSubtitles.isEmpty()) knownSpuIds = spuTrackIds()
+                val added = runCatching {
+                    mediaPlayer.addSlave(IMedia.Slave.Type.Subtitle, Uri.parse(url), true)
+                }.getOrDefault(false)
+                if (added) loadingSubtitles += url else Log.w(TAG, "addSlave rejected a subtitle file")
+            }
+        }
+    }
+
+    private fun onSubtitleTrackAdded() {
+        if (loadingSubtitles.isEmpty()) return   // a track inside the video itself
+        for (id in (spuTrackIds() - knownSpuIds).sorted()) {
+            knownSpuIds = knownSpuIds + id
+            val url = loadingSubtitles.removeFirstOrNull() ?: break
+            subtitleTrackIds[url] = id
+        }
+        // libVLC selects a file as it is added; the viewer may have changed their mind since.
+        applySubtitle()
+    }
+
+    private fun spuTrackIds(): Set<Int> = runCatching {
+        mediaPlayer.spuTracks?.map { it.id }?.filter { it >= 0 }?.toSet()
+    }.getOrNull() ?: emptySet()
+
+    private fun selectSpuTrack(id: Int) {
+        runCatching { if (mediaPlayer.spuTrack != id) mediaPlayer.setSpuTrack(id) }
+            .onFailure { Log.w(TAG, "setSpuTrack($id) failed", it) }
+    }
 
     /**
      * The Media's parsed track table. `MediaPlayer.getMedia()` hands back a RETAINED reference, so it

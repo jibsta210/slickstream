@@ -110,6 +110,8 @@ fun DetailsScreen(
                 onMarkMovieUnwatched = viewModel::markMovieUnwatched,
             )
 
+            state.isLoading && state.preview != null -> DetailsPreview(state.preview!!)
+
             state.isLoading -> LoadingState(Modifier.fillMaxSize())
 
             state.errorMessage != null -> ErrorRetry(
@@ -132,6 +134,49 @@ fun DetailsScreen(
                 .align(Alignment.TopStart)
                 .padding(12.dp),
         )
+    }
+}
+
+/** The tapped card's artwork, title and synopsis while the full details load, placed as [DetailsContent]
+ *  will place them so the page doesn't jump. */
+@Composable
+private fun DetailsPreview(item: MediaItem) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 32.dp),
+    ) {
+        item("backdrop") { BackdropHeader(item = item) }
+        item("meta") {
+            Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = Brand.OnSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RatingBadge(vote = item.voteAverage)
+                    item.year?.let { MetaText(it) }
+                }
+            }
+        }
+        item("loading") {
+            LoadingState(Modifier.fillMaxWidth().padding(vertical = 16.dp).height(50.dp))
+        }
+        item("overview") {
+            Text(
+                text = item.overview,
+                style = MaterialTheme.typography.bodyLarge,
+                color = Brand.OnSurfaceDim,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+        }
     }
 }
 
@@ -163,7 +208,7 @@ private fun DetailsContent(
     ) {
         // --- Collapsing backdrop header with gradient scrim ---
         item("backdrop") {
-            BackdropHeader(details = details)
+            BackdropHeader(item = item)
         }
 
         // --- Title block + meta row ---
@@ -375,8 +420,7 @@ private fun DetailsContent(
 }
 
 @Composable
-private fun BackdropHeader(details: MediaDetails) {
-    val item = details.item
+private fun BackdropHeader(item: MediaItem) {
     val context = LocalContext.current
     Box(
         modifier = Modifier

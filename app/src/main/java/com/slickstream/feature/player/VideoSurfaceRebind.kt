@@ -35,8 +35,8 @@ import androidx.media3.ui.PlayerView
  *
  * WHAT IT DELIBERATELY DOES NOT DO: touch position, media items, `prepare()`, or the torrent. Only
  * the surface binding changes, so playback resumes exactly where it was with no visible re-buffer.
- * It also does not pause on background — SlickStream is a movie player and must hold its session —
- * and it does not hold the screen on while paused (see [KeepScreenOn]): the screensaver starting on a
+ * It also does not pause on background (the screens do that, keeping the player and its buffer) and
+ * it does not hold the screen on while paused (see [KeepScreenOn]): the screensaver starting on a
  * paused movie is CORRECT; only the black picture afterwards was the bug.
  *
  * The decision of whether a rebind is actually due lives in [SurfaceRebindGate] (unit-tested), which

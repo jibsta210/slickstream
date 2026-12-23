@@ -50,6 +50,7 @@ class LiveFloatingPlaybackTest {
         override fun setAudible(value: Boolean) { exo.volume = if (value) 1f else 0f }
         override fun setVideoEnabled(value: Boolean) = Unit
         override fun setVideoCap(cap: LiveMultiView.VideoCap?) = Unit
+        override fun setBackgrounded(value: Boolean) = Unit
         override fun retry() = Unit
         override fun release() = exo.release()
         fun frames(): Int = exo.videoDecoderCounters?.let { it.ensureUpdated(); it.renderedOutputBufferCount } ?: 0

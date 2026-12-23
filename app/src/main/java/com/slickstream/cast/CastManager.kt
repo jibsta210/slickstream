@@ -1,8 +1,6 @@
 package com.slickstream.cast
 
 import android.content.Context
-import android.content.Intent
-import androidx.core.content.ContextCompat
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Log
@@ -14,21 +12,35 @@ import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.cast.framework.CastState
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
+import com.slickstream.core.common.DeviceProfile
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.net.Inet4Address
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 
 /**
- * Thin wrapper around [CastContext]. Initialises the Cast framework lazily and only when Google
- * Play services is present (so Android TV / Play-less devices simply report cast unavailable),
- * and selects the physical LAN interface for the phone's Cast media bridge.
+ * Thin wrapper around [CastContext]. Loads the Cast framework in the background, and only on phones
+ * with Google Play services (a TV never casts out), and selects the physical LAN interface for the
+ * phone's Cast media bridge. Until the load finishes everything here reports "not connected".
  */
 @Singleton
 class CastManager @Inject constructor(
     @ApplicationContext private val context: Context,
+    private val deviceProfile: DeviceProfile,
 ) {
     // CastPlayer.release() ends the SDK session, even with stopReceiver=false. Own one adapter
     // for the app lifetime so leaving a movie does not discard the TV chosen while browsing.
@@ -105,7 +117,7 @@ class CastManager @Inject constructor(
     }
 
     fun connectionSnapshot(): CastConnectionState {
-        val ctx = castContext ?: return CastConnectionState(available = false)
+        val ctx = castContext ?: return CastConnectionState(available = !loadFailed)
         return CastConnectionState(
             connected = ctx.castState == CastState.CONNECTED,
             connecting = ctx.castState == CastState.CONNECTING,
@@ -114,24 +126,56 @@ class CastManager @Inject constructor(
     }
 
     /** Collected on main; listen even before any player exists. Discovery starts with the chooser. */
-    val connection = callbackFlow {
-        val ctx = castContext
-        val listener = CastStateListener { trySend(connectionSnapshot()) }
-        ctx?.addCastStateListener(listener)
+    val connection: Flow<CastConnectionState> = callbackFlow {
+        awaitContext()
         trySend(connectionSnapshot())
-        awaitClose { ctx?.removeCastStateListener(listener) }
+        // After a failed load this waits for a later tap on the Cast button to succeed.
+        val ctx = loadedContext.filterNotNull().first()
+        val listener = CastStateListener { trySend(connectionSnapshot()) }
+        ctx.addCastStateListener(listener)
+        trySend(connectionSnapshot())
+        awaitClose { ctx.removeCastStateListener(listener) }
     }
 
-    /** Null when Play services / Cast is unavailable on this device. */
-    val castContext: CastContext? by lazy {
-        try {
-            val available = GoogleApiAvailability.getInstance()
-                .isGooglePlayServicesAvailable(context) == ConnectionResult.SUCCESS
-            if (available) CastContext.getSharedInstance(context) else null
+    /** Null until [awaitContext] has loaded it, and for good when Cast is unavailable on this device. */
+    val castContext: CastContext? get() = loadedContext.value
+
+    private val loadedContext = MutableStateFlow<CastContext?>(null)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var loading: Deferred<CastContext?>? = null
+
+    /** On a TV there is nothing to load, so Cast is unavailable from the start. */
+    @Volatile
+    private var loadFailed = deviceProfile.isTv
+
+    /**
+     * The Cast framework, loading it on first use. Call on the main thread; the slow part (pulling the
+     * Cast module out of Play services) runs on a background thread. Null when unavailable; asking again
+     * tries again, since the user may have just updated Play services.
+     */
+    suspend fun awaitContext(): CastContext? {
+        castContext?.let { return it }
+        if (deviceProfile.isTv) return null
+        val load = loading?.takeIf { it.isActive } ?: scope.async { loadContext() }.also { loading = it }
+        return load.await()
+    }
+
+    private suspend fun loadContext(): CastContext? {
+        val loaded = try {
+            val playServices = withContext(Dispatchers.IO) {
+                GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context)
+            }
+            if (playServices == ConnectionResult.SUCCESS) {
+                CastContext.getSharedInstance(context, Dispatchers.IO.asExecutor()).await()
+            } else null
         } catch (t: Throwable) {
             Log.w(TAG, "Cast unavailable", t)
             null
         }
+        loadedContext.value = loaded
+        loadFailed = loaded == null
+        return loaded
     }
 
     val isAvailable: Boolean get() = castContext != null
@@ -146,11 +190,11 @@ class CastManager @Inject constructor(
     }
 
     fun startHosting() {
-        ContextCompat.startForegroundService(context, Intent(context, CastStreamingService::class.java))
+        CastStreamingService.start(context)
     }
 
     fun stopHosting() {
-        context.stopService(Intent(context, CastStreamingService::class.java))
+        CastStreamingService.stop(context)
     }
 
     /** Pick the physical LAN, never a cellular/VPN address that the receiver cannot reach. */

@@ -55,7 +55,9 @@ class TorrentEngine @Inject constructor(
     private val deviceProfile: DeviceProfile,
 ) {
 
-    private val session = SessionManager()
+    /** Lazy because constructing it loads the ~13 MB native library, and Hilt builds this class on the
+     *  main thread at launch. First touched by [ensureStarted], off-main. */
+    private val session by lazy { SessionManager() }
     private val started = AtomicBoolean(false)
 
     /**
@@ -160,7 +162,14 @@ class TorrentEngine @Inject constructor(
         /** Guards the probe state machine (epoch + scan + verdict + latch) so a re-select and a probe
          *  commit cannot interleave. Distinct from nativeLock, which serialises NATIVE calls only. */
         val probeLock = Any()
+
+        /** Piece ranges reads are blocked on right now, so an abandoned read can tell which of its
+         *  pieces another read still needs. */
+        val rangeClaims: MutableSet<RangeClaim> = ConcurrentHashMap.newKeySet()
     }
+
+    /** One blocked read. Plain class on purpose: two reads of the same pieces are separate claims. */
+    private class RangeClaim(val pieces: IntRange)
 
     /** Lifecycle of the "where exactly is the moov" probe for one torrent. */
     private sealed interface MoovProbe {
@@ -1554,9 +1563,16 @@ class TorrentEngine @Inject constructor(
     /**
      * Ensure the byte range [start, endInclusive] of the selected file is downloaded,
      * raising the priority of the covering pieces and polling until they arrive (or timeout).
-     * Returns true if the range is fully available.
+     * Returns true if the range is fully available. [isCancelled] is checked on every poll, so a read
+     * whose client has gone stops waiting and gives its pieces' urgency back.
      */
-    suspend fun ensureRange(infoHash: String, start: Long, endInclusive: Long, timeoutMs: Long): Boolean {
+    suspend fun ensureRange(
+        infoHash: String,
+        start: Long,
+        endInclusive: Long,
+        timeoutMs: Long,
+        isCancelled: () -> Boolean = { false },
+    ): Boolean {
         val active = torrents[infoHash] ?: return false
         val handle = active.handle?.takeIf { it.isValid } ?: return false
         if (active.pieceLength <= 0) return false
@@ -1580,27 +1596,55 @@ class TorrentEngine @Inject constructor(
         val idx = indexPieceRange(active)
         val deadlineLast = if (lastNeeded >= idx.first) maxOf(lastNeeded, idx.last) else lastNeeded
 
-        // Bump priority + deadlines so libtorrent fetches these next, in order. Best-effort: a
-        // concurrent stop() can invalidate the handle mid-loop, making the native call throw.
-        synchronized(nativeLock) {
-            runCatching {
-                var deadline = 0
-                for (p in firstNeeded..deadlineLast) {
-                    if (p in active.firstPiece..active.lastPiece) {
-                        handle.piecePriority(p, Priority.TOP_PRIORITY)
-                        handle.setPieceDeadline(p, deadline)
-                        deadline += 30
+        // Claimed BEFORE arming, so another read being abandoned right now spares these pieces.
+        val claim = RangeClaim(firstNeeded..deadlineLast)
+        active.rangeClaims += claim
+        try {
+            // Bump priority + deadlines so libtorrent fetches these next, in order. Best-effort: a
+            // concurrent stop() can invalidate the handle mid-loop, making the native call throw.
+            synchronized(nativeLock) {
+                runCatching {
+                    var deadline = 0
+                    for (p in firstNeeded..deadlineLast) {
+                        if (p in active.firstPiece..active.lastPiece) {
+                            handle.piecePriority(p, Priority.TOP_PRIORITY)
+                            handle.setPieceDeadline(p, deadline)
+                            deadline += 30
+                        }
                     }
                 }
             }
-        }
 
-        val deadlineAt = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadlineAt) {
-            if (rangeAvailable(handle, active, firstNeeded, lastNeeded)) return true
-            delay(RANGE_POLL_INTERVAL_MS)
+            val deadlineAt = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadlineAt) {
+                if (rangeAvailable(handle, active, firstNeeded, lastNeeded)) return true
+                if (isCancelled()) {
+                    abandonClaim(active, claim)
+                    return false
+                }
+                delay(RANGE_POLL_INTERVAL_MS)
+            }
+            return rangeAvailable(handle, active, firstNeeded, lastNeeded)
+        } finally {
+            active.rangeClaims -= claim
         }
-        return rangeAvailable(handle, active, firstNeeded, lastNeeded)
+    }
+
+    /** Drop the deadlines only [claim] wanted, so pieces nobody reads any more stop outranking the live
+     *  position. Priorities stay: the bytes are still part of the file. */
+    private fun abandonClaim(active: ActiveTorrent, claim: RangeClaim) {
+        val index = indexPieceRange(active)
+        synchronized(nativeLock) {
+            val handle = active.handle?.takeIf { it.isValid } ?: return
+            active.rangeClaims -= claim
+            val stillWanted = active.rangeClaims.map { it.pieces } +
+                listOf(index, active.armedReadaheadFirst..active.armedReadaheadLast)
+            runCatching {
+                for (p in ReadaheadSchedule.abandonedPieces(claim.pieces, stillWanted)) {
+                    if (p in active.firstPiece..active.lastPiece) handle.resetPieceDeadline(p)
+                }
+            }.onFailure { Log.w(TAG, "abandonClaim failed", it) }
+        }
     }
 
     private fun rangeAvailable(
@@ -2347,6 +2391,28 @@ class TorrentEngine @Inject constructor(
                 resumeDir.mkdirs()
                 handle.saveResumeData(TorrentHandle.SAVE_INFO_DICT)
             }.onFailure { Log.w(TAG, "saveResume failed for $infoHash", it) }
+        }
+    }
+
+    /**
+     * Snapshot resume data for everything being streamed or downloaded, in case the process is killed
+     * before a pause. Torrents still verifying their files are skipped: their piece list is incomplete,
+     * and saving it would make finished pieces look missing next time.
+     */
+    fun checkpointStreaming() {
+        val hashes = synchronized(acquisitionStateLock) { streamingLeaseCounts.keys.toList() }
+        for (hash in hashes) {
+            if (snapshot(hash)?.isChecking == false) saveResume(hash)
+        }
+    }
+
+    /** libtorrent stops requesting data after a disk-full write error and never retries by itself. Call
+     *  once there is room again. Leaves the piece deadlines alone, unlike [resume]. */
+    fun clearUploadMode(infoHash: String) {
+        synchronized(nativeLock) {
+            val handle = torrents[infoHash]?.handle?.takeIf { it.isValid } ?: return
+            runCatching { handle.unsetFlags(TorrentFlags.UPLOAD_MODE) }
+                .onFailure { Log.w(TAG, "clearUploadMode failed for $infoHash", it) }
         }
     }
 

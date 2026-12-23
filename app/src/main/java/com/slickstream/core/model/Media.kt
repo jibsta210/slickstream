@@ -77,7 +77,7 @@ fun Episode.hasAired(today: String = isoToday()): Boolean = airDate?.let { it <=
  *  in sync with DownloadManager.downloadSeason's enqueue filter — the download buttons/aggregate
  *  counters gate on exactly the set the backend will enqueue, or the UI hides/undercounts rows the
  *  season download actually creates. */
-fun Episode.isDownloadable(): Boolean = airDate == null || hasAired()
+fun Episode.isDownloadable(today: String = isoToday()): Boolean = airDate == null || hasAired(today)
 
 /** Today as "YYYY-MM-DD" in local time — no java.time needed (works on every API level). */
 fun isoToday(): String =

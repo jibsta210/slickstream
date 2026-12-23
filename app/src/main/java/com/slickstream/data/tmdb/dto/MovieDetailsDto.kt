@@ -9,6 +9,7 @@ data class MovieDetailsDto(
     @SerialName("id") val id: Int = 0,
     @SerialName("title") val title: String? = null,
     @SerialName("original_title") val originalTitle: String? = null,
+    @SerialName("original_language") val originalLanguage: String? = null,
     @SerialName("overview") val overview: String? = null,
     @SerialName("tagline") val tagline: String? = null,
     @SerialName("poster_path") val posterPath: String? = null,

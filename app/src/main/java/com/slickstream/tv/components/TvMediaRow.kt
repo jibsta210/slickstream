@@ -31,8 +31,7 @@ import com.slickstream.ui.theme.Brand
  * offset comes back on its own — the row therefore only scrolls when the target is genuinely off
  * screen, which is what keeps "exactly where I was" exact.
  *
- * Both parameters default to null/[title], so callers that do not opt in (e.g. the details screen's
- * "More Like This") behave exactly as before.
+ * Both parameters default to null/[title]; a caller that does not opt in gets no restore.
  */
 @Composable
 fun TvMediaRow(
@@ -54,22 +53,25 @@ fun TvMediaRow(
     val restoreIndex = remember(pendingKey, items) {
         if (pendingKey.isEmpty()) -1 else items.indexOfFirst { tvItemKey(it) == pendingKey }
     }
-    // Fallback target for a restore that cannot land (see below). Item 0 of the row we were left
-    // through is always composed, so it is the one anchor guaranteed to be attachable.
+    // Fallback target for a restore that cannot land (see below).
     val firstAnchor = remember { TvFocusAnchor() }
 
-    LaunchedEffect(restoreIndex) {
+    LaunchedEffect(pendingKey, restoreIndex) {
         // claim() is one-shot for the whole screen: without it, scrolling this row out of the
         // LazyColumn and back would re-run the restore and yank focus off wherever the user had
         // moved to.
-        if (restoreIndex < 0 || focusTicket == null || !focusTicket.claim()) return@LaunchedEffect
-        state.bringItemIntoComposition(restoreIndex)
-        if (focusTicket.anchor.requestUntilFocused()) return@LaunchedEffect
+        if (pendingKey.isEmpty() || focusTicket == null || !focusTicket.claim()) return@LaunchedEffect
+        // Missing (restoreIndex < 0) is normal: playing a New Episodes tile removes it from its row.
+        if (restoreIndex >= 0) {
+            state.bringItemIntoComposition(restoreIndex)
+            if (focusTicket.anchor.requestUntilFocused()) return@LaunchedEffect
+        }
         // NEVER settle with nothing focused. claim() is spent whether or not the restore lands, so
         // without this a miss (the tile was recycled out, the row reloaded shorter, the list changed
         // under us) leaves the screen with NO focus at all and the remote feeling dead until the user
         // guesses a direction. Landing on the row's first tile is wrong-but-recoverable; landing
         // nowhere is not. Grid screens already fall back this way (TvCategory/TvFavorites).
+        state.bringItemIntoComposition(0)
         firstAnchor.requestUntilFocused()
     }
 
@@ -107,7 +109,7 @@ fun TvMediaRow(
                         index == restoreIndex -> focusTicket?.anchor
                         // Only worn while a restore is actually pending for THIS row, so a row with no
                         // ticket never carries a stray anchor.
-                        index == 0 && restoreIndex >= 0 -> firstAnchor
+                        index == 0 && pendingKey.isNotEmpty() -> firstAnchor
                         else -> null
                     },
                 )

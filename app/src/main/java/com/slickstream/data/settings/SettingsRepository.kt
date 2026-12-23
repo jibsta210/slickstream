@@ -318,7 +318,8 @@ class SettingsRepository @Inject constructor(
 
     /** LWW clock bump for a synced-field write. */
     private fun MutablePreferences.stampSynced() {
-        this[KEY_SYNC_UPDATED] = System.currentTimeMillis()
+        // Always forward, or an edit here loses to a value written by a device whose clock runs ahead.
+        this[KEY_SYNC_UPDATED] = maxOf(System.currentTimeMillis(), (this[KEY_SYNC_UPDATED] ?: 0L) + 1)
     }
     suspend fun setScreenCalibration(scale: Float, offsetX: Float, offsetY: Float) = dataStore.edit {
         it[KEY_SCREEN_SCALE] = scale.coerceIn(SCALE_MIN, SCALE_MAX)
@@ -351,15 +352,8 @@ class SettingsRepository @Inject constructor(
         )
     }
 
-    /** A stable content signature over the synced fields (ignores updatedAt) — lets the coordinator
-     *  skip echo-pushes when a write merely reflects a value we just applied from the cloud. */
-    fun syncedSignature(map: Map<String, Any?>): String =
-        SYNCED_KEYS.joinToString("|") { "${it}=${map[it]}" }
-
     /** When the local synced settings were last changed (ms). 0 = never (defaults). */
     suspend fun syncedUpdatedAt(): Long = dataStore.data.first()[KEY_SYNC_UPDATED] ?: 0L
-
-    suspend fun stampSyncedUpdated(ts: Long) = dataStore.edit { it[KEY_SYNC_UPDATED] = ts }
 
     /** Apply a settings doc pulled from the cloud, writing only the synced fields (unknown/garbage
      *  values are ignored, keeping the current local value). Stamps the local LWW clock to the
@@ -439,13 +433,6 @@ class SettingsRepository @Inject constructor(
         val KEY_SCREEN_OFF_X = floatPreferencesKey("screen_offset_x")
         val KEY_SCREEN_OFF_Y = floatPreferencesKey("screen_offset_y")
         val KEY_SYNC_UPDATED = longPreferencesKey("settings_sync_updated_at")
-
-        /** Field order for [syncedSignature] — keep in sync with [syncedSettingsMap]'s keys. */
-        val SYNCED_KEYS = listOf(
-            "wifiQuality", "cellularQuality", "density", "subtitlesEnabled", "subtitleLanguage",
-            "audioLanguage", "subtitleSize", "subtitleStyle", "streamSize", "upNextPercent",
-            "movieBarPercent", "customSourceUrl",
-        )
 
         // Calibration bounds (shared by the persisted read/write and the live in-memory preview).
         const val SCALE_MIN = 0.80f

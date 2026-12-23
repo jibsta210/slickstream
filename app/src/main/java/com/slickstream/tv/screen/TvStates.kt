@@ -11,14 +11,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.tv.material3.Button
 import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.slickstream.tv.components.TvFocusAnchor
+import com.slickstream.tv.components.TvPillButton
 import com.slickstream.ui.theme.Brand
 import androidx.compose.material3.CircularProgressIndicator
 
@@ -55,15 +58,21 @@ fun TvLoading(modifier: Modifier = Modifier) {
 }
 
 /**
- * Friendly TV error state with a focusable "Try again" button (auto-receives initial D-pad
- * focus so the user can retry without hunting for it).
+ * Friendly TV error state with a "Try again" button.
+ *
+ * @param requestFocus focus the button when it appears. For screens without the nav rail, where nothing
+ *   else could hold focus; on rail screens the menu keeps it.
  */
 @Composable
 fun TvErrorRetry(
     message: String,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
+    requestFocus: Boolean = false,
 ) {
+    val anchor = remember { TvFocusAnchor() }
+    LaunchedEffect(Unit) { if (requestFocus) anchor.requestUntilFocused() }
+
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.Center,
@@ -85,18 +94,12 @@ fun TvErrorRetry(
                 color = Brand.OnSurfaceDim,
                 textAlign = TextAlign.Center,
             )
-            Button(onClick = onRetry) {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = null,
-                    modifier = Modifier.size(20.dp),
-                )
-                Text(
-                    text = "Try again",
-                    style = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.padding(start = 8.dp),
-                )
-            }
+            TvPillButton(
+                label = "Try again",
+                onClick = onRetry,
+                icon = Icons.Rounded.Refresh,
+                focusAnchor = anchor,
+            )
         }
     }
 }

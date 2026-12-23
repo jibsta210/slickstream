@@ -153,7 +153,7 @@ fun TvPosterCard(
                     },
             ) {
                 if (image != null) {
-                    var loaded by remember(image) { mutableStateOf(false) }
+                    var settled by remember(image) { mutableStateOf(false) }
                     val context = androidx.compose.ui.platform.LocalContext.current
                     // Hard decode ceiling — a ~360px poster is plenty for this tile, so Coil
                     // doesn't decode full-res TMDB bitmaps during D-pad scroll (frame drops + GC
@@ -166,14 +166,19 @@ fun TvPosterCard(
                         coil.request.ImageRequest.Builder(context)
                             .data(image)
                             .size(if (wide) 480 else 360, if (wide) 270 else 540)
+                            .crossfade(false) // the app ImageLoader turns it on by default
                             .build()
                     }
                     AsyncImage(
                         model = request,
                         contentDescription = item.title,
                         contentScale = ContentScale.Crop,
-                        onState = { st -> loaded = st is coil.compose.AsyncImagePainter.State.Success },
-                        modifier = Modifier.fillMaxSize().shimmer(active = !loaded),
+                        // A failed load counts as settled too, or its shimmer would run forever.
+                        onState = { st ->
+                            settled = st is coil.compose.AsyncImagePainter.State.Success ||
+                                st is coil.compose.AsyncImagePainter.State.Error
+                        },
+                        modifier = Modifier.fillMaxSize().shimmer(active = !settled),
                     )
                 } else {
                     // No artwork will EVER arrive for this tile — static fill, not shimmer, or the

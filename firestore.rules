@@ -17,6 +17,9 @@ rules_version = '2';
 //
 // NOTE: this file is the source of truth, but Firestore does not read it from the repo — it must be
 // deployed (`firebase deploy --only firestore:rules`) for a change here to take effect.
+//
+// WARNING: the live rules also allow the `pairing` collection (TV sign-in), which this file is missing.
+// Copy that rule from the Firebase console before deploying, or pairing a TV will stop working.
 service cloud.firestore {
   match /databases/{database}/documents {
 

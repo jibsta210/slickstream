@@ -93,8 +93,11 @@ fun TvCategoryScreen(
             last >= state.items.size - 10
         }
     }
-    LaunchedEffect(shouldPage, state.items.size, state.endReached) {
-        if (shouldPage && state.items.isNotEmpty()) viewModel.loadMore()
+    LaunchedEffect(shouldPage, state.items.size, state.endReached, state.pagingFailed) {
+        if (!shouldPage || state.items.isEmpty()) return@LaunchedEffect
+        // Still at the bottom after a failed page: keep trying quietly, with no footer to focus.
+        if (state.pagingFailed) kotlinx.coroutines.delay(PAGING_RETRY_MS)
+        viewModel.loadMore()
     }
 
     Column(
@@ -128,7 +131,12 @@ fun TvCategoryScreen(
         when {
             state.isLoading && state.isEmpty -> TvLoading(Modifier.fillMaxSize())
             state.error != null && state.isEmpty ->
-                TvErrorRetry(message = state.error!!, onRetry = viewModel::retry, modifier = Modifier.fillMaxSize())
+                TvErrorRetry(
+                    message = state.error!!,
+                    onRetry = viewModel::retry,
+                    modifier = Modifier.fillMaxSize(),
+                    requestFocus = true,
+                )
             state.isEmpty -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
                     "Nothing here yet.",
@@ -190,3 +198,6 @@ fun TvCategoryScreen(
 
 /** How many poster rows the category/search grids aim to fit in the viewport at once. */
 private const val TARGET_ROWS = 2
+
+/** Pause between attempts when the next page of titles fails to load. */
+private const val PAGING_RETRY_MS = 5_000L

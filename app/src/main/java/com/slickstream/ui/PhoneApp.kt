@@ -1,13 +1,12 @@
 package com.slickstream.ui
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,6 +15,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -54,14 +55,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -70,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NamedNavArgument
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -87,6 +88,7 @@ import android.content.ContextWrapper
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import coil.compose.AsyncImage
 import com.slickstream.core.model.MediaItem
 import com.slickstream.core.model.MediaType
@@ -94,6 +96,7 @@ import com.slickstream.core.model.WatchHistoryItem
 import com.slickstream.feature.auth.AuthViewModel
 import com.slickstream.feature.catalog.CatalogScreen
 import com.slickstream.feature.details.DetailsScreen
+import com.slickstream.feature.details.MediaPreviews
 import com.slickstream.feature.favorites.FavoritesScreen
 import com.slickstream.feature.home.HomeScreen
 import com.slickstream.feature.player.PlayerScreen
@@ -112,10 +115,14 @@ import com.slickstream.feature.search.VoiceState
 import com.slickstream.navigation.NavArg
 import com.slickstream.navigation.Routes
 import com.slickstream.navigation.TopLevelDestination
+import com.slickstream.navigation.goBack
+import com.slickstream.navigation.isCurrent
 import com.slickstream.ui.components.ErrorRetry
 import com.slickstream.ui.components.LoadingState
 import com.slickstream.ui.components.PosterCard
 import com.slickstream.ui.theme.Brand
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 /**
  * Root composable for the phone / tablet form factor. Hosts a Material3 [Scaffold] with a bottom
@@ -132,7 +139,6 @@ fun PhoneApp() {
     val navController = rememberNavController()
     val authViewModel: AuthViewModel = hiltViewModel()
     val user by authViewModel.user.collectAsStateWithLifecycle()
-    val isSignedIn = user != null
 
     // Active profile drives the top-bar avatar (colour + initial). The picker is its own route.
     val profileViewModel: ProfileViewModel = hiltViewModel()
@@ -165,7 +171,8 @@ fun PhoneApp() {
     }
 
     val backStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = backStackEntry?.destination?.route
+    // Null only until the NavHost's first frame, which is always Home on a fresh start.
+    val currentRoute = backStackEntry?.destination?.route ?: Routes.HOME
     val showBottomBar = currentRoute in CHROME_ROUTES
     val showTopBar = currentRoute in TOP_LEVEL_ROUTES
     val showCastBar = currentRoute != Routes.PLAYER && currentRoute != Routes.LIVE
@@ -176,11 +183,9 @@ fun PhoneApp() {
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             Column {
-                AnimatedVisibility(
-                    visible = showTopBar,
-                    enter = slideInVertically { -it },
-                    exit = slideOutVertically { -it },
-                ) {
+                // The bars switch at once, not animated: an animated bar keeps its height until it
+                // finishes, which resizes the new page halfway through.
+                if (showTopBar) {
                     TopBar(
                         activeProfile = activeProfile,
                         onSearch = { navController.navigate(Routes.SEARCH) { launchSingleTop = true } },
@@ -195,11 +200,7 @@ fun PhoneApp() {
             }
         },
         bottomBar = {
-            AnimatedVisibility(
-                visible = showBottomBar,
-                enter = slideInVertically { it },
-                exit = slideOutVertically { it },
-            ) {
+            if (showBottomBar) {
                 BottomBar(
                     currentDestination = backStackEntry,
                     onSelect = { destination ->
@@ -209,88 +210,102 @@ fun PhoneApp() {
             }
         },
     ) { innerPadding ->
+        val latestPadding = rememberUpdatedState(innerPadding)
         NavHost(
             navController = navController,
             startDestination = Routes.HOME,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
+            modifier = Modifier.fillMaxSize(),
+            enterTransition = { fadeIn(tween(PAGE_FADE_IN_MS)) },
+            exitTransition = { fadeOut(tween(PAGE_FADE_OUT_MS)) },
         ) {
-            composable(Routes.HOME) {
+            fun page(
+                route: String,
+                arguments: List<NamedNavArgument> = emptyList(),
+                content: @Composable (NavBackStackEntry) -> Unit,
+            ) = composable(route, arguments) { entry ->
+                PagePadding(
+                    padding = { latestPadding.value },
+                    live = backStackEntry?.id == entry.id,
+                ) { content(entry) }
+            }
+
+            page(Routes.HOME) { entry ->
                 HomeScreen(
-                    onMediaClick = { item -> navController.navigateToDetails(item) },
-                    onPlayClick = { item -> navController.navigateToPlayer(item) },
-                    onResumeClick = { history -> navController.navigateToPlayer(history) },
-                    onOpenDownloads = { navController.navigate(Routes.DOWNLOADS) { launchSingleTop = true } },
+                    onMediaClick = { item -> navController.navigateToDetails(entry, item) },
+                    onPlayClick = { item -> navController.navigateToPlayer(entry, item) },
+                    onResumeClick = { history -> navController.navigateToPlayer(entry, history) },
+                    onOpenDownloads = { navController.open(entry, Routes.DOWNLOADS) },
                 )
             }
 
-            composable(Routes.MOVIES) {
+            page(Routes.MOVIES) { entry ->
                 CatalogScreen(
                     mediaType = MediaType.MOVIE,
-                    onMediaClick = { item -> navController.navigateToDetails(item) },
-                    onPlayClick = { item -> navController.navigateToPlayer(item) },
+                    onMediaClick = { item -> navController.navigateToDetails(entry, item) },
+                    onPlayClick = { item -> navController.navigateToPlayer(entry, item) },
+                    onResumeClick = { history -> navController.navigateToPlayer(entry, history) },
                     onCategoryClick = { genreId, name ->
-                        navController.navigate(Routes.category(MediaType.MOVIE, genreId, name))
+                        navController.open(entry, Routes.category(MediaType.MOVIE, genreId, name))
                     },
                 )
             }
 
-            composable(Routes.TV) {
+            page(Routes.TV) { entry ->
                 CatalogScreen(
                     mediaType = MediaType.TV,
-                    onMediaClick = { item -> navController.navigateToDetails(item) },
-                    onPlayClick = { item -> navController.navigateToPlayer(item) },
+                    onMediaClick = { item -> navController.navigateToDetails(entry, item) },
+                    onPlayClick = { item -> navController.navigateToPlayer(entry, item) },
+                    onResumeClick = { history -> navController.navigateToPlayer(entry, history) },
                     onCategoryClick = { genreId, name ->
-                        navController.navigate(Routes.category(MediaType.TV, genreId, name))
+                        navController.open(entry, Routes.category(MediaType.TV, genreId, name))
                     },
                 )
             }
 
-            composable(Routes.SEARCH) {
+            page(Routes.SEARCH) { entry ->
                 SearchScreen(
-                    onMediaClick = { item -> navController.navigateToDetails(item) },
+                    onMediaClick = { item -> navController.navigateToDetails(entry, item) },
                 )
             }
 
-            composable(Routes.SPORTS) {
+            page(Routes.SPORTS) { entry ->
                 SportsScreen(
-                    onOpenPlayer = { navController.navigate(Routes.LIVE) },
+                    onOpenPlayer = { navController.open(entry, Routes.LIVE) },
                 )
             }
 
-            composable(Routes.LIVE) {
-                LivePlayerScreen(onBack = { navController.popBackStack() })
+            page(Routes.LIVE) { entry ->
+                LivePlayerScreen(onBack = { navController.goBack(entry) })
             }
 
-            composable(Routes.FAVORITES) {
+            page(Routes.FAVORITES) { entry ->
                 FavoritesScreen(
-                    onMediaClick = { item -> navController.navigateToDetails(item) },
-                    isSignedIn = isSignedIn,
+                    onMediaClick = { item -> navController.navigateToDetails(entry, item) },
+                    isSignedIn = user != null,
                     onSignIn = onSignIn,
                 )
             }
 
-            composable(Routes.PROFILE) {
+            page(Routes.PROFILE) { entry ->
                 ProfileScreen(
                     onSignIn = onSignIn,
-                    onOpenSettings = { navController.navigate(Routes.SETTINGS) { launchSingleTop = true } },
-                    onOpenDownloads = { navController.navigate(Routes.DOWNLOADS) { launchSingleTop = true } },
-                    onOpenDiagnostics = { navController.navigate(Routes.DIAGNOSTICS) { launchSingleTop = true } },
-                    onSwitchProfile = { navController.navigate(Routes.PROFILE_PICKER) { launchSingleTop = true } },
+                    onOpenSettings = { navController.open(entry, Routes.SETTINGS) },
+                    onOpenDownloads = { navController.open(entry, Routes.DOWNLOADS) },
+                    onOpenDiagnostics = { navController.open(entry, Routes.DIAGNOSTICS) },
+                    onSwitchProfile = { navController.open(entry, Routes.PROFILE_PICKER) },
                     onBack = {
-                        if (!navController.popBackStack()) {
+                        if (navController.isCurrent(entry) && !navController.popBackStack()) {
                             navController.navigateToTopLevel(TopLevelDestination.entries.first())
                         }
                     },
                 )
             }
 
-            composable(Routes.DIAGNOSTICS) {
-                com.slickstream.feature.diagnostics.DiagnosticsScreen(onBack = { navController.popBackStack() })
+            page(Routes.DIAGNOSTICS) { entry ->
+                com.slickstream.feature.diagnostics.DiagnosticsScreen(onBack = { navController.goBack(entry) })
             }
 
-            composable(Routes.PROFILE_PICKER) {
+            page(Routes.PROFILE_PICKER) { entry ->
                 ProfilePickerScreen(
                     onProfileChosen = {
                         navController.navigate(Routes.HOME) {
@@ -299,7 +314,7 @@ fun PhoneApp() {
                         }
                     },
                     onBack = {
-                        if (!navController.popBackStack()) {
+                        if (navController.isCurrent(entry) && !navController.popBackStack()) {
                             navController.navigate(Routes.HOME) {
                                 popUpTo(Routes.HOME) { inclusive = true }
                                 launchSingleTop = true
@@ -309,19 +324,19 @@ fun PhoneApp() {
                 )
             }
 
-            composable(Routes.SETTINGS) {
-                SettingsScreen(onBack = { navController.popBackStack() })
+            page(Routes.SETTINGS) { entry ->
+                SettingsScreen(onBack = { navController.goBack(entry) })
             }
-            composable(Routes.DOWNLOADS) {
+            page(Routes.DOWNLOADS) { entry ->
                 com.slickstream.feature.downloads.DownloadsScreen(
-                    onBack = { navController.popBackStack() },
+                    onBack = { navController.goBack(entry) },
                     onPlay = { type, id, season, episode ->
-                        navController.navigate(Routes.player(type, id, season, episode))
+                        navController.open(entry, Routes.player(type, id, season, episode))
                     },
                 )
             }
 
-            composable(
+            page(
                 route = Routes.CATEGORY,
                 arguments = listOf(
                     navArgument(NavArg.MEDIA_TYPE) { type = NavType.StringType },
@@ -337,32 +352,32 @@ fun PhoneApp() {
                     mediaType = type,
                     genreId = args?.getInt(NavArg.GENRE_ID) ?: -1,
                     genreName = args?.getString(NavArg.GENRE_NAME).orEmpty(),
-                    onMediaClick = { item -> navController.navigateToDetails(item) },
-                    onBack = { navController.popBackStack() },
+                    onMediaClick = { item -> navController.navigateToDetails(entry, item) },
+                    onBack = { navController.goBack(entry) },
                 )
             }
 
-            composable(
+            page(
                 route = Routes.DETAILS,
                 arguments = listOf(
                     navArgument(NavArg.MEDIA_TYPE) { type = NavType.StringType },
                     // DetailsViewModel reads MEDIA_ID as a String first (toIntOrNull); keep it String.
                     navArgument(NavArg.MEDIA_ID) { type = NavType.StringType },
                 ),
-            ) {
+            ) { entry ->
                 DetailsScreen(
                     onPlay = { mediaType, mediaId, season, episode ->
-                        navController.navigate(Routes.player(mediaType, mediaId, season, episode))
+                        navController.open(entry, Routes.player(mediaType, mediaId, season, episode))
                     },
                     onStartOver = { mediaType, mediaId ->
-                        navController.navigate(Routes.player(mediaType, mediaId, startOver = true))
+                        navController.open(entry, Routes.player(mediaType, mediaId, startOver = true))
                     },
-                    onBack = { navController.popBackStack() },
-                    onMediaClick = { item -> navController.navigateToDetails(item) },
+                    onBack = { navController.goBack(entry) },
+                    onMediaClick = { item -> navController.navigateToDetails(entry, item) },
                 )
             }
 
-            composable(
+            page(
                 route = Routes.PLAYER,
                 arguments = listOf(
                     navArgument(NavArg.MEDIA_TYPE) { type = NavType.StringType },
@@ -381,11 +396,11 @@ fun PhoneApp() {
                         defaultValue = false
                     },
                 ),
-            ) {
-                PlayerScreen(onBack = { navController.popBackStack() })
+            ) { entry ->
+                PlayerScreen(onBack = { navController.goBack(entry) })
             }
 
-            composable(Routes.LOGIN) {
+            page(Routes.LOGIN) {
                 com.slickstream.feature.auth.LoginScreen(
                     onSignedIn = {
                         navController.navigate(Routes.HOME) {
@@ -403,6 +418,32 @@ fun PhoneApp() {
             }
         }
     }
+}
+
+// --- Page transitions -------------------------------------------------------
+
+private const val PAGE_FADE_IN_MS = 150
+private const val PAGE_FADE_OUT_MS = 100
+
+/**
+ * Insets one page from the bars. Pages differ in which bars they show, so a page that is fading out
+ * ([live] = false) keeps the padding it had instead of jumping to the next page's.
+ */
+@Composable
+private fun PagePadding(padding: () -> PaddingValues, live: Boolean, content: @Composable () -> Unit) {
+    val direction = LocalLayoutDirection.current
+    val held = remember { arrayOfNulls<PaddingValues>(1) }
+    val applied = held[0].takeUnless { live } ?: padding().let {
+        // Copied out: the Scaffold reuses one PaddingValues object and changes what it returns.
+        PaddingValues(
+            start = it.calculateStartPadding(direction),
+            top = it.calculateTopPadding(),
+            end = it.calculateEndPadding(direction),
+            bottom = it.calculateBottomPadding(),
+        )
+    }
+    held[0] = applied
+    Box(Modifier.fillMaxSize().padding(applied)) { content() }
 }
 
 // --- Bottom navigation ------------------------------------------------------
@@ -560,26 +601,33 @@ private fun NavHostController.navigateToTopLevelSafe(route: String) {
     navigate(route) { launchSingleTop = true }
 }
 
-private fun NavHostController.navigateToDetails(item: MediaItem) {
-    navigate(Routes.details(item.mediaType, item.id))
+/** Open [route] from a tap on [from]'s page. Repeat taps while that page fades out do nothing. */
+private fun NavHostController.open(from: NavBackStackEntry, route: String) {
+    if (isCurrent(from)) navigate(route)
 }
 
-private fun NavHostController.navigateToPlayer(item: MediaItem) {
-    // Hero / direct-play. TV without an explicit episode defaults to S1E1 in the player chain.
+private fun NavHostController.navigateToDetails(from: NavBackStackEntry, item: MediaItem) {
+    MediaPreviews.put(item)
+    open(from, Routes.details(item.mediaType, item.id))
+}
+
+private fun NavHostController.navigateToPlayer(from: NavBackStackEntry, item: MediaItem) {
+    // Play from the start: a film, or a show with no watch history (see feature/home/HeroPlay).
     val (season, episode) = if (item.mediaType == MediaType.TV) 1 to 1 else null to null
-    navigate(Routes.player(item.mediaType, item.id, season, episode))
+    open(from, Routes.player(item.mediaType, item.id, season, episode))
 }
 
-private fun NavHostController.navigateToPlayer(history: WatchHistoryItem) {
+private fun NavHostController.navigateToPlayer(from: NavBackStackEntry, history: WatchHistoryItem) {
     // continueWatching is pre-resolved in HomeViewModel (the finished->next-episode roll happens there),
     // so resume exactly the episode the tile shows.
-    navigate(
+    open(
+        from,
         Routes.player(
             history.media.mediaType,
             history.media.id,
             history.progress.season,
             history.progress.episode,
-        )
+        ),
     )
 }
 
@@ -596,7 +644,10 @@ private fun SearchScreen(
     viewModel: SearchViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
+    // The mic level (rmsDb) changes many times a second and nothing here shows it.
+    val voiceState by remember(viewModel) {
+        viewModel.voiceState.map { it.copy(rmsDb = 0f) }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = viewModel.voiceState.value.copy(rmsDb = 0f))
     val context = LocalContext.current
 
     // Request RECORD_AUDIO on demand, then start listening once granted.
@@ -706,11 +757,36 @@ private fun SearchField(
 
 @Composable
 private fun MicButton(isListening: Boolean, onClick: () -> Unit) {
-    // Pulsing ring while listening, static otherwise.
-    val transition = rememberInfiniteTransition(label = "mic-pulse")
-    val pulse by transition.animateFloat(
+    Box(
+        modifier = Modifier
+            .padding(end = 6.dp)
+            .size(36.dp),
+    ) {
+        if (isListening) MicPulse(Modifier.matchParentSize())
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .clip(CircleShape)
+                .background(if (isListening) Brand.Violet else Brand.SurfaceVariant)
+                .clickable(onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Mic,
+                contentDescription = if (isListening) "Stop voice search" else "Voice search",
+                tint = if (isListening) Color.White else Brand.Cyan,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+/** The pulsing ring. Its own composable so the endless animation exists only while listening. */
+@Composable
+private fun MicPulse(modifier: Modifier = Modifier) {
+    val pulse = rememberInfiniteTransition(label = "mic-pulse").animateFloat(
         initialValue = 1f,
-        targetValue = 1.18f,
+        targetValue = 1.3f,
         animationSpec = infiniteRepeatable(
             animation = tween(700),
             repeatMode = RepeatMode.Reverse,
@@ -718,22 +794,13 @@ private fun MicButton(isListening: Boolean, onClick: () -> Unit) {
         label = "mic-scale",
     )
     Box(
-        modifier = Modifier
-            .padding(end = 6.dp)
-            .size(36.dp)
-            .scale(if (isListening) pulse else 1f)
-            .clip(CircleShape)
-            .background(if (isListening) Brand.Violet else Brand.SurfaceVariant)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.Mic,
-            contentDescription = if (isListening) "Stop voice search" else "Voice search",
-            tint = if (isListening) Color.White else Brand.Cyan,
-            modifier = Modifier.size(20.dp),
-        )
-    }
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = pulse.value
+                scaleY = pulse.value
+            }
+            .background(Brand.Violet.copy(alpha = 0.45f), CircleShape),
+    )
 }
 
 @Composable
@@ -760,7 +827,8 @@ private fun SearchBody(
             modifier = Modifier.fillMaxSize(),
         )
 
-        state.isLoading -> LoadingState(modifier = Modifier.fillMaxSize())
+        // Results already up stay up while the next search runs.
+        state.isLoading && state.results.isEmpty() -> LoadingState(modifier = Modifier.fillMaxSize())
 
         state.isEmpty -> SearchMessage(
             title = "No results",
