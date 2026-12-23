@@ -214,7 +214,9 @@ class TorrentStreamerImpl @Inject constructor(
         val lowStorage = AtomicBoolean(false)
         scope.launch {
             runCatching {
-                cache.enforceBudget(protectedSet(), reserveBytes = bytesStillToStore(infoHash))
+                cache.enforceBudget(
+                    protectedSet(), reserveBytes = bytesStillToStore(infoHash), onlyIfItFits = true,
+                )
                 val usable = cache.usableSpace()
                 val left = bytesStillToStore(infoHash)
                 lowStorage.set(left > 0L && usable != null && usable < left + DISK_FLOOR_BYTES)
@@ -740,7 +742,7 @@ class TorrentStreamerImpl @Inject constructor(
     override fun isPlaybackDownloading(): Boolean = playbackCompetesWith(null)
 
     override suspend fun makeRoom(bytes: Long) = withContext(Dispatchers.IO) {
-        runCatching { cache.enforceBudget(protectedSet(), reserveBytes = bytes) }
+        runCatching { cache.enforceBudget(protectedSet(), reserveBytes = bytes, onlyIfItFits = true) }
         Unit
     }
 

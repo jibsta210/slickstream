@@ -272,6 +272,12 @@ class DownloadManager @Inject constructor(
             // Cancel first so the worker stops writing progress / re-pinning as we tear the row down.
             val worker = activeJobs.remove(d.key)
             worker?.cancel()
+            // The caller's copy may be older than the row: the worker can have picked a source (and pinned
+            // it) while the "delete?" question was on screen.
+            val hashes = setOfNotNull(
+                d.infoHash,
+                dao.get(d.mediaId, d.mediaType, d.season ?: -1, d.episode ?: -1)?.infoHash,
+            )
             // Drop the row BEFORE deciding on eviction so the still-referenced check below sees the
             // remaining rows only.
             dao.deleteByKey(d.mediaId, d.mediaType, d.season ?: -1, d.episode ?: -1)
@@ -279,7 +285,7 @@ class DownloadManager @Inject constructor(
             // Let the worker let go of its file. Bounded: it may be inside a blocking socket read, after
             // which it stops without touching the disk again.
             worker?.let { withTimeoutOrNull(WORKER_STOP_TIMEOUT_MS) { it.join() } }
-            d.infoHash?.let { hash ->
+            hashes.forEach { hash ->
                 // SEASON-PACK GUARD: every episode downloaded from one pack shares this infoHash, and
                 // evict() deletes ALL of the torrent's files. Only unpin+evict when no other download
                 // row still references the hash — otherwise deleting E02 would nuke E01's finished file.

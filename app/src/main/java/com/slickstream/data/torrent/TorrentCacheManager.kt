@@ -107,10 +107,12 @@ class TorrentCacheManager @Inject constructor(
         protectedHashes: Set<String>,
         maxBytes: Long = configuredMaxBytes,
         reserveBytes: Long = 0L,
+        /** Don't clear anything for a reservation that still wouldn't fit afterwards. */
+        onlyIfItFits: Boolean = false,
     ): Long {
         val total = cacheSizeBytes()
-        val effectiveMax = cacheCeiling(total, usableSpace(), maxBytes, reserveBytes)
-        if (total <= effectiveMax) return 0L
+        val usable = usableSpace()
+        if (total <= cacheCeiling(total, usable, maxBytes, reserveBytes)) return 0L
         var freed = 0L
         // NOTE: do NOT exclude engine.isActive() here. Torrents kept paused-in-session for fast resume
         // now have valid handles too (engine stop(removeFiles=false) no longer removes them), so an
@@ -121,6 +123,9 @@ class TorrentCacheManager @Inject constructor(
         val candidates = cachedTorrents()
             .filter { it !in protectedHashes && it !in pinned && !engine.isAcquiring(it) }
             .sortedBy { lastAccess(it) }
+        val hopeless = onlyIfItFits && usable != null &&
+            usable + candidates.sumOf { sizeOf(it) } < reserveBytes
+        val effectiveMax = cacheCeiling(total, usable, maxBytes, if (hopeless) 0L else reserveBytes)
         for (hash in candidates) {
             if (total - freed <= effectiveMax) break
             val before = total - freed

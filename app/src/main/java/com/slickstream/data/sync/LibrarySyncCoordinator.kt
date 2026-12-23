@@ -69,7 +69,10 @@ class LibrarySyncCoordinator @Inject constructor(
         )
         mirror = m
         job = scope.launch {
-            launch { m.run() }
+            launch {
+                store.bindAccount(uid)
+                m.run()
+            }
             launch { syncSettings() }
         }
     }

@@ -1105,10 +1105,20 @@ class PlayerViewModel @Inject constructor(
         bufferWatchdogJob = viewModelScope.launch {
             var lastHead = -1L
             var lastProgressAt = android.os.SystemClock.elapsedRealtime()
+            var lastTick = lastProgressAt
             while (isActive) {
                 delay(WATCHDOG_TICK_MS)
                 if (_uiState.value is PlayerUiState.Playing) return@launch
                 val now = android.os.SystemClock.elapsedRealtime()
+                if (appInBackground) {
+                    // Playback can't start off screen, so that time must not count against the source.
+                    bufferingSinceMs += now - lastTick
+                    lastProgressAt += now - lastTick
+                    if (firstReadyAtMs > 0L) firstReadyAtMs += now - lastTick
+                    lastTick = now
+                    continue
+                }
+                lastTick = now
                 val head = lastEmittedDownloadedBytes
                 if (head > lastHead) {
                     lastHead = head
@@ -1416,10 +1426,11 @@ class PlayerViewModel @Inject constructor(
         }
         // This file can't fit on the device. Take a smaller release if there is one, else play on: the
         // part being watched may still fit.
-        if (status.lowStorage && status.streamUrl == null && !hasReachedPlaying) {
-            findSmallerHealthySource()?.let { smaller ->
+        if (status.lowStorage && status.streamUrl == null && !hasReachedPlaying && !sourcePickedByUser) {
+            val untried = _sources.value.filter { it.infoHash !in triedInfoHashes }
+            findSmallerHealthySource(untried, MIN_PLAUSIBLE_BYTES)?.let { smaller ->
                 diagnostics.breadcrumb("lowStorage -> smaller source")
-                selectSource(smaller)
+                switchSource(smaller, byUser = false)
                 return
             }
         }
@@ -1586,15 +1597,19 @@ class PlayerViewModel @Inject constructor(
      * a SMALLEST size preference, then verifies it is genuinely below the current size. Null when no
      * such source exists (so we never suggest a switch that wouldn't help).
      */
-    private fun findSmallerHealthySource(): StreamSource? {
+    private fun findSmallerHealthySource(
+        among: List<StreamSource> = _sources.value,
+        minPlausibleBytes: Long = 0L,
+    ): StreamSource? {
         val current = _currentSource.value ?: return null
         val currentSize = current.sizeBytes ?: return null
         val pref = currentNetworkMaxTier ?: return null
         val candidate = StreamPicker.pick(
-            list = _sources.value,
+            list = among,
             maxTier = pref,
             sizePref = StreamSizePreference.SMALLEST,
             lowPower = deviceProfile.isLowPower,
+            minPlausibleBytes = minPlausibleBytes,
         ) ?: return null
         if (candidate.infoHash == current.infoHash) return null
         val candidateSize = candidate.sizeBytes ?: return null
@@ -3759,6 +3774,9 @@ class PlayerViewModel @Inject constructor(
         /** Pre-player buffering wall-clock before the watchdog will consider a source a failure. */
         const val FAILOVER_BUFFER_BUDGET_MS = 75_000L
         /** Watchdog poll cadence while waiting for a source to become playable. */
+        /** Releases below this are decoys, not a film or episode (matches the download floor's intent). */
+        const val MIN_PLAUSIBLE_BYTES = 60L * 1024 * 1024
+
         const val WATCHDOG_TICK_MS = 3_000L
         /** Head bytes flat this long (while still not playing) = stalled swarm -> fail over. */
         const val WATCHDOG_STALL_MS = 30_000L

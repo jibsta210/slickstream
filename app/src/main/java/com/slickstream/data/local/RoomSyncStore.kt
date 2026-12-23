@@ -1,5 +1,9 @@
 package com.slickstream.data.local
 
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import com.slickstream.core.repository.ProfileRepository
 import com.slickstream.data.local.dao.SyncDao
 import com.slickstream.data.local.entity.FavoriteEntity
@@ -12,6 +16,7 @@ import com.slickstream.data.sync.SyncPayload
 import com.slickstream.data.sync.SyncRecord
 import com.slickstream.data.sync.SyncStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.sync.Mutex
@@ -24,9 +29,17 @@ import javax.inject.Singleton
 class RoomSyncStore @Inject constructor(
     private val dao: SyncDao,
     private val profiles: ProfileRepository,
+    private val prefs: DataStore<Preferences>,
 ) : SyncStore {
 
     private val reconcileLock = Mutex()
+
+    override suspend fun bindAccount(accountId: String) {
+        val previous = prefs.data.first()[KEY_ACCOUNT]
+        if (previous == accountId) return
+        if (previous != null) dao.clearAllTombstones()
+        prefs.edit { it[KEY_ACCOUNT] = accountId }
+    }
 
     override fun localChanges(kind: SyncKind): Flow<Unit> {
         val rows = when (kind) {
@@ -134,5 +147,6 @@ class RoomSyncStore @Inject constructor(
 
     private companion object {
         const val MAX_MERGE_HOPS = 8
+        val KEY_ACCOUNT = stringPreferencesKey("library_sync_account")
     }
 }

@@ -126,7 +126,7 @@ class LibraryRepositoryImpl @Inject constructor(
             durationMs = WATCHED_SENTINEL_MS,
             updatedAt = now,
         )
-        syncDao.saveLocalProgress(WatchHistoryEntity.from(item, progress, addedAt = now, profileId = pid))
+        syncDao.saveLocalProgress(WatchHistoryEntity.from(item, progress, addedAt = now, profileId = pid), explicit = true)
     }
 
     override suspend fun markUnwatched(item: MediaItem, season: Int?, episode: Int?) {

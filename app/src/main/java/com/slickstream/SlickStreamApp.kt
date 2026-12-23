@@ -53,7 +53,10 @@ class SlickStreamApp : Application(), ImageLoaderFactory {
         // bootstrapped — and the persisted .session_state restored — by the time the user presses
         // Play. Otherwise the first stream pays session.start + DHT bootstrap on the critical path.
         // ensureStarted() is idempotent (AtomicBoolean guard), so this is safe to fire-and-forget.
+        // Shortly AFTER launch: on a weak box it otherwise competes with drawing the first screen. Playing
+        // sooner than that starts it on demand.
         appIoScope.launch {
+            kotlinx.coroutines.delay(ENGINE_WARM_DELAY_MS)
             runCatching { torrentEngine.ensureStarted() }
         }
         // When the whole app goes to background, flush libtorrent's DHT/session state so the next
@@ -106,5 +109,9 @@ class SlickStreamApp : Application(), ImageLoaderFactory {
         // Via the streamer, which knows which hashes are actively streaming/warmed (protected) and
         // runs the eviction off-main.
         runCatching { torrentStreamer.onMemoryPressure() }
+    }
+
+    private companion object {
+        const val ENGINE_WARM_DELAY_MS = 2_500L
     }
 }

@@ -192,6 +192,7 @@ class LivePlayerViewModel @Inject constructor(
 
     fun expand(id: Int) {
         if (_sessions.value.none { it.id == id }) return
+        resumeAudio()
         _expandedId.value = id
         _audibleId.value = id
         applyPolicy()
@@ -210,6 +211,7 @@ class LivePlayerViewModel @Inject constructor(
         val list = _sessions.value
         val target = list.firstOrNull { it.id == id } ?: return
         if (list.firstOrNull()?.id == id) return
+        resumeAudio()
         _sessions.value = listOf(target) + list.filter { it.id != id }
         // You promoted it to the big picture — you want to hear it.
         _audibleId.value = id
@@ -225,6 +227,7 @@ class LivePlayerViewModel @Inject constructor(
     }
 
     fun switchFeed(id: Int, index: Int) {
+        resumeAudio()
         (_sessions.value.firstOrNull { it.id == id } as? LiveSession)?.switchTo(index)
     }
 

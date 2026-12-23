@@ -318,7 +318,8 @@ class SettingsRepository @Inject constructor(
 
     /** LWW clock bump for a synced-field write. */
     private fun MutablePreferences.stampSynced() {
-        this[KEY_SYNC_UPDATED] = System.currentTimeMillis()
+        // Always forward, or an edit here loses to a value written by a device whose clock runs ahead.
+        this[KEY_SYNC_UPDATED] = maxOf(System.currentTimeMillis(), (this[KEY_SYNC_UPDATED] ?: 0L) + 1)
     }
     suspend fun setScreenCalibration(scale: Float, offsetX: Float, offsetY: Float) = dataStore.edit {
         it[KEY_SCREEN_SCALE] = scale.coerceIn(SCALE_MIN, SCALE_MAX)

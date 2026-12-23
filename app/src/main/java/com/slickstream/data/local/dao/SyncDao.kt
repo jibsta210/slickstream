@@ -46,6 +46,9 @@ abstract class SyncDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun putTombstone(t: SyncTombstoneEntity)
 
+    @Query("DELETE FROM sync_tombstones")
+    abstract suspend fun clearAllTombstones()
+
     @Query("DELETE FROM sync_tombstones WHERE kind = :kind AND docKey = :key")
     abstract suspend fun clearTombstone(kind: String, key: String)
 
@@ -113,16 +116,16 @@ abstract class SyncDao {
      * Save progress made on THIS device. The stored timestamp always moves forward, so a TV box whose
      * clock runs behind can still update a row last written by another device. A save that is only
      * slightly older than the stored one is a late asynchronous write for a moment already superseded
-     * (e.g. the 10-second tick landing after "episode finished") and is dropped.
+     * (e.g. the 10-second tick landing after "episode finished") and is dropped, unless the user asked for it ([explicit]).
      */
     @Transaction
-    open suspend fun saveLocalProgress(entity: WatchHistoryEntity) {
+    open suspend fun saveLocalProgress(entity: WatchHistoryEntity, explicit: Boolean = false) {
         val key = keyOf(entity)
         val existing =
             historyRow(entity.id, entity.mediaType, entity.seasonKey, entity.episodeKey, entity.profileId)
         val floor = maxOf(existing?.updatedAt ?: 0L, tombstone(HISTORY, key)?.deletedAt ?: 0L)
         val behind = floor - entity.updatedAt
-        if (behind in 1..LATE_WRITE_WINDOW_MS) return
+        if (!explicit && behind in 1..LATE_WRITE_WINDOW_MS) return
         putHistory(if (behind >= 0) entity.copy(updatedAt = floor + 1) else entity)
         clearTombstone(HISTORY, key)
     }

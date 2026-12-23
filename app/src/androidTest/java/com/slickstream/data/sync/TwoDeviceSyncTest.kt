@@ -59,13 +59,14 @@ class TwoDeviceSyncTest {
         private val prefs = PreferenceDataStoreFactory.create(scope = scope) { File(context.cacheDir, "$id.preferences_pb") }
         val profiles = ProfileRepositoryImpl(db.profileDao(), db.syncDao(), prefs)
         val library = LibraryRepositoryImpl(db.favoriteDao(), db.watchHistoryDao(), profiles, db.syncDao())
+        val store = RoomSyncStore(db.syncDao(), profiles, prefs)
         private val mirror = LibraryMirror(
-            RoomSyncStore(db.syncDao(), profiles),
+            store,
             FirestoreCloud { firestore.collection("users").document(account).collection(it.collection) },
             historyThrottleMs = 1_000,
         )
         private var job: Job? = null
-        fun online() = apply { job = scope.launch { mirror.run() } }
+        fun online() = apply { job = scope.launch { store.bindAccount(account); mirror.run() } }
         fun flush() = mirror.flush()
         suspend fun close() { job?.cancel(); firestore.terminate().await(); scope.cancel(); app.delete() }
         suspend fun position(e: Int) = library.getProgress(SHOW.id, SHOW.mediaType, 1, e)?.positionMs
@@ -151,6 +152,27 @@ class TwoDeviceSyncTest {
         eventually("third device") { third.names() == listOf("Jake") }
         delay(1_000)
         assertTrue("Kids" !in phone.names() && "Kids" !in tv.names())
+    }
+
+    @Test fun switchingAccountsDoesNotCarryDeletionsOver() = runBlocking {
+        val tv = Device("tv")
+        tv.store.bindAccount("someone-else")
+        val before = System.currentTimeMillis()
+        tv.library.toggleFavorite(SHOW); tv.library.toggleFavorite(SHOW)   // removed under the old account
+        val phone = Device("phone")
+        phone.db.syncDao().mergeFavorite(
+            com.slickstream.data.local.entity.FavoriteEntity.from(SHOW, before - 60_000, "default"),
+        )
+        phone.online(); delay(1_500); tv.online()
+        eventually("favourite arrives") { tv.library.isFavorite(SHOW.id, SHOW.mediaType) }
+        assertTrue(phone.library.isFavorite(SHOW.id, SHOW.mediaType))
+    }
+
+    @Test fun markWatchedWinsOverAClockThatRunsAhead() = runBlocking {
+        val phone = Device("phone")
+        phone.library.saveProgress(SHOW, at(1, 5_000, System.currentTimeMillis() + 40_000))
+        phone.library.markWatched(SHOW, 1, 1)
+        assertEquals(true, phone.library.getProgress(SHOW.id, SHOW.mediaType, 1, 1)?.isFinished)
     }
 
     @Test fun leavingTheAppUploadsTheLastPosition() = runBlocking {

@@ -83,6 +83,7 @@ class LibraryMirrorTest {
         }
         fun save(kind: SyncKind, r: SyncRecord) { rows.getValue(kind)[r.key] = r; version.value++ }
         override suspend fun reconcileProfiles() = Unit
+        override suspend fun bindAccount(accountId: String) = Unit
         override suspend fun resolveProfile(profileId: String) = profileId
         fun episode(e: Int) = (rows.getValue(SyncKind.HISTORY)[key(e)]?.payload as? SyncPayload.HistoryData)?.progress
     }

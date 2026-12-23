@@ -67,6 +67,10 @@ interface SyncStore {
     /** Fold same-named duplicate profiles together and repair a dangling active profile. */
     suspend fun reconcileProfiles()
 
+    /** Called before syncing with [accountId]. Deletions made under another account are forgotten: both
+     *  accounts use the same row keys, so they would delete the new account's rows. */
+    suspend fun bindAccount(accountId: String)
+
     /** Follow profile merges to the surviving id. */
     suspend fun resolveProfile(profileId: String): String
 }
