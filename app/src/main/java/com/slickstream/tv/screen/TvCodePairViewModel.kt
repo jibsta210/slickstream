@@ -46,10 +46,11 @@ class TvCodePairViewModel @Inject constructor(
                 _state.value = State.Error("Cloud pairing isn't set up yet (add google-services.json + enable Firestore).")
                 return@launch
             }
-            val c = (100000..999999).random().toString()
-            code = c
-            if (!firebaseSync.createPairing(c)) {
-                _state.value = State.Error("Couldn't reach the pairing service. Make sure Cloud Firestore is enabled.")
+            var c = newCode()
+            // A second code covers one that is in use, or whose first try got through without a reply.
+            if (!firebaseSync.createPairing(c)) c = newCode().takeIf { firebaseSync.createPairing(it) }.orEmpty()
+            if (c.isEmpty()) {
+                _state.value = State.Error("Couldn't reach the pairing service. Check the TV's connection and try again.")
                 return@launch
             }
             _state.value = State.Showing(c)
@@ -76,10 +77,13 @@ class TvCodePairViewModel @Inject constructor(
         }
     }
 
+    private fun newCode() = (100000..999999).random().toString().also { code = it }
+
     fun cancel() {
         job?.cancel()
         job = null
-        code?.let { c -> viewModelScope.launch { firebaseSync.deletePairing(c) } }
+        code?.let(firebaseSync::deletePairing)
+        code = null
     }
 
     override fun onCleared() {

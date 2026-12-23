@@ -13,13 +13,11 @@ rules_version = '2';
 //                               record of what someone watches and when.
 //
 // So the only rule that matters: a signed-in user may touch their OWN document subtree and nothing
-// else. No public reads, no cross-user access, no unauthenticated writes.
+// else. The two exceptions below (TV pairing, diagnostics) are narrow and spelled out.
 //
 // NOTE: this file is the source of truth, but Firestore does not read it from the repo — it must be
 // deployed (`firebase deploy --only firestore:rules`) for a change here to take effect.
-//
-// WARNING: the live rules also allow the `pairing` collection (TV sign-in), which this file is missing.
-// Copy that rule from the Firebase console before deploying, or pairing a TV will stop working.
+// Test it first: scripts/firestore-rules.test.mjs.
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -27,6 +25,45 @@ service cloud.firestore {
     // unauthenticated request (request.auth == null) fails both comparisons and is denied.
     match /users/{uid}/{document=**} {
       allow read, write: if request.auth != null && request.auth.uid == uid;
+    }
+
+    // TV sign-in mailbox, keyed by the 6-digit code on the TV. The signed-in phone leaves a Google ID
+    // token here and the TV, which has no session yet, picks it up seconds later and deletes the doc.
+    //   - NEVER allow list: listing hands every waiting sign-in token to anyone with the public API key.
+    //   - A doc can only start as an empty "waiting" one, so a mistyped code cannot store a token.
+    //   - Only a signed-in phone may fill it, once, and it goes dead 10 minutes after it was made.
+    match /pairing/{code} {
+      allow get: if resource == null || pairingIsFresh();
+      allow list: if false;
+      allow create: if code.matches('^[0-9]{6}$') && isWaitingPairing();
+      // Either a phone claiming a live code, or a TV reusing a code whose old doc was never cleaned up.
+      allow update: if isPairingClaim() || (!pairingIsFresh() && isWaitingPairing());
+      allow delete: if true;
+    }
+
+    function pairingIsFresh() {
+      return resource.data.get('createdAt', null) is timestamp &&
+             request.time < resource.data.createdAt + duration.value(10, 'm');
+    }
+
+    function isWaitingPairing() {
+      return request.resource.data.keys().hasOnly(['createdAt', 'status']) &&
+             request.resource.data.createdAt == request.time &&
+             request.resource.data.status == 'waiting';
+    }
+
+    function isPairingClaim() {
+      return request.auth != null && pairingIsFresh() && !('idToken' in resource.data) &&
+             request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['idToken', 'name', 'email', 'photoUrl', 'claimedAt']) &&
+             request.resource.data.idToken is string && request.resource.data.idToken.size() < 8192 &&
+             request.resource.data.claimedAt == request.time &&
+             isShortText('name') && isShortText('email') && isShortText('photoUrl');
+    }
+
+    function isShortText(field) {
+      let value = request.resource.data.get(field, null);
+      return value == null || (value is string && value.size() < 2048);
     }
 
     // Anonymous crash/playback diagnostics. Keyed by a random install UUID (never an email or user id)

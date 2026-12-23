@@ -48,12 +48,26 @@ class LinkTvViewModel @Inject constructor(
             }
             when (val r = authRepository.acquireIdToken(activity)) {
                 is DataResult.Success -> {
+                    // An account kept from an older failed link has no Firebase session. Sign it in
+                    // properly, so the shown account, the session and sync all agree.
+                    if (firebaseSync.uid() == null) {
+                        val linked = authRepository.signInWithIdToken(r.data)
+                        if (linked is DataResult.Error) {
+                            _state.value = State.Error(linked.message)
+                            return@launch
+                        }
+                    }
                     val profile: UserProfile? = authRepository.currentUser.value
-                    val ok = firebaseSync.claimPairing(
+                    val claim = firebaseSync.claimPairing(
                         code.trim(), r.data, profile?.displayName, profile?.email, profile?.photoUrl,
                     )
-                    _state.value = if (ok) State.Success
-                    else State.Error("Couldn't reach the pairing service. Check Firestore is enabled.")
+                    _state.value = when (claim) {
+                        FirebaseSync.PairingClaim.CLAIMED -> State.Success
+                        FirebaseSync.PairingClaim.UNKNOWN_CODE ->
+                            State.Error("No TV is showing that code. Check it, or get a new code on the TV.")
+                        FirebaseSync.PairingClaim.FAILED ->
+                            State.Error("Couldn't reach the pairing service. Check your connection and try again.")
+                    }
                 }
                 is DataResult.Error -> _state.value = State.Error(r.message)
             }

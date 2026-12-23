@@ -5,9 +5,12 @@ import android.util.Log
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.MetadataChanges
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -113,36 +116,54 @@ class FirebaseSync @Inject constructor(
     // --- TV pairing mailbox -------------------------------------------------
     // A short-lived Firestore doc keyed by a code the TV shows. The signed-in phone writes its
     // Google id-token + profile into it; the TV polls, signs in, and deletes it. Works without a
-    // Firebase Auth session (rules allow the /pairing collection for the brief window).
+    // Firebase Auth session on the TV; the phone must have one (see /pairing in firestore.rules).
+    // Transactions, because a plain set() waits forever while offline and is sent much later.
 
     /** TV: create the pending pairing doc for [code]. Returns false if Firestore is unavailable. */
     suspend fun createPairing(code: String): Boolean {
         val d = db ?: return false
         return try {
-            d.collection(PAIRING).document(code).set(
-                mapOf("createdAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(), "status" to "waiting"),
-            ).await()
+            val doc = d.collection(PAIRING).document(code)
+            val waiting = mapOf("createdAt" to FieldValue.serverTimestamp(), "status" to "waiting")
+            d.runTransaction { it.set(doc, waiting); null }.await()
             true
         } catch (t: Throwable) {
             Log.w(TAG, "createPairing failed", t); false
         }
     }
 
-    /** Phone: write the account's id-token + profile into the TV's [code]. */
-    suspend fun claimPairing(code: String, idToken: String, name: String?, email: String?, photoUrl: String?): Boolean {
-        val d = db ?: return false
+    enum class PairingClaim { CLAIMED, UNKNOWN_CODE, FAILED }
+
+    /** Phone: write the account's id-token + profile into the TV's [code], if a TV is showing it.
+     *  Needs a Firebase session: the rules refuse a claim without one. */
+    suspend fun claimPairing(code: String, idToken: String, name: String?, email: String?, photoUrl: String?): PairingClaim {
+        val d = db ?: return PairingClaim.FAILED
         return try {
-            d.collection(PAIRING).document(code).set(
-                mapOf(
-                    "idToken" to idToken,
-                    "name" to name, "email" to email, "photoUrl" to photoUrl,
-                    "claimedAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
-                ),
-                com.google.firebase.firestore.SetOptions.merge(),
-            ).await()
-            true
+            val doc = d.collection(PAIRING).document(code)
+            val claim = mapOf(
+                "idToken" to idToken,
+                "name" to name, "email" to email, "photoUrl" to photoUrl,
+                "claimedAt" to FieldValue.serverTimestamp(),
+            )
+            val claimed = d.runTransaction { tx ->
+                val snap = tx.get(doc)
+                val stored = snap.getString("idToken")
+                when {
+                    !snap.exists() -> false
+                    stored == null -> { tx.update(doc, claim); true }
+                    // Ours already: the first try got through and only its reply was lost.
+                    else -> stored == idToken
+                }
+            }.await()
+            if (claimed) PairingClaim.CLAIMED else PairingClaim.UNKNOWN_CODE
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
-            Log.w(TAG, "claimPairing failed", t); false
+            Log.w(TAG, "claimPairing failed", t)
+            // The rules hide a code that has expired.
+            if ((t as? FirebaseFirestoreException)?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                PairingClaim.UNKNOWN_CODE
+            } else PairingClaim.FAILED
         }
     }
 
@@ -158,8 +179,9 @@ class FirebaseSync @Inject constructor(
         }
     }
 
-    suspend fun deletePairing(code: String) {
-        runCatching { db?.collection(PAIRING)?.document(code)?.delete()?.await() }
+    /** Not suspending, so the clean-up still goes out when the screen that asked for it is closing. */
+    fun deletePairing(code: String) {
+        runCatching { db?.collection(PAIRING)?.document(code)?.delete() }
     }
 
     // --- Library (profiles, favourites, history) ------------------------------
